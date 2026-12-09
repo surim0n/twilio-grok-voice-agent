@@ -22,6 +22,7 @@ const express = require('express');
 const WebSocket = require('ws');
 const twilio = require('twilio');
 const { buildQuestionPayload, createQuestionWebhook } = require('./question-webhook');
+const { createProviderRegistry, OPENAI_VOICES } = require('./providers');
 
 const PORT = Number(process.env.PORT || 3000);
 const OWNER_DISPLAY_NAME = String(process.env.OWNER_NAME || 'the owner').trim();
@@ -379,10 +380,18 @@ const VOICE_CONFIRM_MS = 3000;
 function switchSessionVoice(session, requested, { announce = true, reason = 'api', send } = {}) {
   if (!session) return { ok: false, error: 'no session' };
   const emit = send || sendGrok;
-  const next = resolveVoiceId(requested);
+  const providerId = session.provider || 'xai';
+  if (providerId === 'openai') {
+    // OpenAI fixes the voice once the session has produced audio.
+    if (!isProviderVoice('openai', requested)) {
+      return { ok: false, error: `unknown openai voice "${String(requested || '').slice(0, 40)}" (use ${OPENAI_VOICES.join(', ')})` };
+    }
+    if (session.audioProduced) return { ok: false, unsupported: true, error: OPENAI_VOICE_SWITCH_ERROR };
+  }
+  const next = resolveProviderVoice(providerId, requested);
   if (!next) return { ok: false, error: 'voice required' };
   const prev = session.grokVoice || session.voice;
-  const label = voiceDisplayName(next);
+  const label = providerVoiceLabel(providerId, next);
 
   // Already confirmed by xAI: nothing to do.
   if (sameVoice(next, session.voice) && sameVoice(next, session.grokVoice)) {
@@ -431,7 +440,7 @@ function awaitVoiceConfirm(session, voice) {
       session.voiceWaiters = (session.voiceWaiters || []).filter((x) => x !== w);
       if (sameVoice(session.voice, voice) && !sameVoice(session.grokVoice, voice)) {
         console.warn(
-          `[voice] xAI did not confirm ${voice} within ${VOICE_CONFIRM_MS}ms; still ${session.grokVoice || 'unknown'} callSid=${session.callSid}`
+          `[voice] ${session.provider === 'openai' ? 'OpenAI' : 'xAI'} did not confirm ${voice} within ${VOICE_CONFIRM_MS}ms; still ${session.grokVoice || 'unknown'} callSid=${session.callSid}`
         );
         // Roll back to what the caller actually hears, so /voice and the tool can retry.
         if (session.grokVoice) session.voice = session.grokVoice;
@@ -462,8 +471,96 @@ if (!isKnownVoice(XAI_VOICE)) {
   console.warn(`[warn] XAI_VOICE=${XAI_VOICE} is not a built-in voice or VOICE_ALIASES entry; xAI ignores unknown ids`);
 }
 const XAI_MODEL = process.env.XAI_VOICE_MODEL || 'grok-voice-latest';
-const XAI_REALTIME_URL = `wss://api.x.ai/v1/realtime?model=${encodeURIComponent(XAI_MODEL)}`;
 let grokRealtimeUrlOverride = '';
+
+// ─── Speech-to-speech providers (xAI Grok Voice, OpenAI Realtime) ───
+const OPENAI_API_KEY = String(process.env.OPENAI_API_KEY || '').trim();
+const OPENAI_REALTIME_MODEL = String(process.env.OPENAI_REALTIME_MODEL || '').trim() || 'gpt-realtime-2.1';
+const OPENAI_REALTIME_MINI_MODEL = String(process.env.OPENAI_REALTIME_MINI_MODEL || '').trim() || 'gpt-realtime-2.1-mini';
+const providerRegistry = createProviderRegistry({
+  defaultId: process.env.VOICE_PROVIDER,
+  xai: { apiKey: XAI_API_KEY, model: XAI_MODEL, voiceDefault: XAI_VOICE, voices: () => availableVoiceNames().map((n) => n.toLowerCase()) },
+  openai: {
+    apiKey: OPENAI_API_KEY,
+    model: OPENAI_REALTIME_MODEL,
+    miniModel: OPENAI_REALTIME_MINI_MODEL,
+    voiceDefault: String(process.env.OPENAI_VOICE || '').trim().toLowerCase() || 'marin',
+    transcribeModel: String(process.env.OPENAI_TRANSCRIBE_MODEL || '').trim(),
+    turnDetection: String(process.env.OPENAI_TURN_DETECTION || '').trim().toLowerCase(),
+    eagerness: String(process.env.OPENAI_VAD_EAGERNESS || '').trim().toLowerCase(),
+  },
+});
+const DEFAULT_PROVIDER = providerRegistry.defaultId;
+if (providerRegistry.requestedDefaultInvalid) {
+  console.warn(`[warn] VOICE_PROVIDER=${process.env.VOICE_PROVIDER} is not one of ${providerRegistry.ids.join(', ')}; using xai`);
+}
+if (!OPENAI_VOICES.includes(providerRegistry.providers.openai.voiceDefault)) {
+  console.warn(`[warn] OPENAI_VOICE=${providerRegistry.providers.openai.voiceDefault} is not an OpenAI voice (${OPENAI_VOICES.join(', ')})`);
+}
+if (!OPENAI_API_KEY) {
+  console.warn('[warn] OPENAI_API_KEY not set — the openai voice provider is unconfigured (xai unaffected)');
+}
+
+/** The provider adapter a session runs on. */
+function providerFor(session) {
+  return providerRegistry.get((session && session.provider) || DEFAULT_PROVIDER);
+}
+
+/** Validates a /call provider value. Returns { ok, id } or { ok:false, error }. */
+function resolveCallProvider(requested, explicit) {
+  const id = String(requested == null || requested === '' ? DEFAULT_PROVIDER : requested).trim().toLowerCase();
+  if (!providerRegistry.has(id)) return { ok: false, error: `unknown provider "${String(requested).slice(0, 40)}" (use ${providerRegistry.ids.join(' or ')})` };
+  // A provider without an API key can't take the call. The implicit xai default keeps its old behaviour
+  // (the call is placed and the media bridge logs the missing key) so existing setups don't change.
+  if (!providerRegistry.get(id).configured && (explicit || id !== 'xai')) {
+    return { ok: false, error: `provider not configured: set ${id === 'openai' ? 'OPENAI_API_KEY' : 'XAI_API_KEY'}` };
+  }
+  return { ok: true, id };
+}
+
+/** Per-call model: default, "mini" (openai), or an explicit id (lightly validated). */
+function resolveCallModel(providerId, requested) {
+  const p = providerRegistry.get(providerId);
+  if (requested == null || requested === '') return { ok: true, model: p.model };
+  const raw = String(requested).trim();
+  if (raw.toLowerCase() === 'mini') {
+    if (providerId !== 'openai') return { ok: false, error: 'model "mini" is only available on provider openai' };
+    return { ok: true, model: p.miniModel };
+  }
+  if (!/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(raw)) return { ok: false, error: 'model must be "mini" or a model id (letters, digits, . _ -)' };
+  if (providerId === 'openai' && !/realtime/i.test(raw)) return { ok: false, error: 'openai model must be a realtime model (e.g. gpt-realtime-2.1)' };
+  if (providerId === 'xai' && !/voice/i.test(raw)) return { ok: false, error: 'xai model must be a voice model (e.g. grok-voice-latest)' };
+  return { ok: true, model: raw };
+}
+
+/** Voice id for a provider: xAI keeps VOICE_ALIASES resolution; OpenAI uses its built-in names. */
+function resolveProviderVoice(providerId, requested) {
+  if (providerId === 'openai') {
+    const v = String(requested || '').trim().toLowerCase();
+    return v || providerRegistry.providers.openai.voiceDefault;
+  }
+  return resolveVoiceId(requested || XAI_VOICE);
+}
+
+function isProviderVoice(providerId, requested) {
+  if (providerId === 'openai') return OPENAI_VOICES.includes(String(requested || '').trim().toLowerCase());
+  return isKnownVoice(requested);
+}
+
+function providerVoiceNames(providerId) {
+  if (providerId === 'openai') return OPENAI_VOICES.map((v) => v.charAt(0).toUpperCase() + v.slice(1));
+  return availableVoiceNames();
+}
+
+function providerVoiceLabel(providerId, voice) {
+  if (providerId === 'openai') {
+    const v = String(voice || '');
+    return v.charAt(0).toUpperCase() + v.slice(1);
+  }
+  return voiceDisplayName(voice);
+}
+
+const OPENAI_VOICE_SWITCH_ERROR = 'voice switching is not supported mid-call on openai';
 
 function setGrokRealtimeUrlForTests(url) {
   grokRealtimeUrlOverride = url ? String(url) : '';
@@ -687,12 +784,16 @@ function buildSetVoiceTool() {
 const SET_VOICE_TOOL = buildSetVoiceTool();
 
 /** Prompt rule shared by every call style: real voices only, no claimed switches without the tool. */
-function voiceRulesLine(currentVoice) {
+function voiceRulesLine(currentVoice, providerId) {
+  if (providerId === 'openai') {
+    // OpenAI cannot change the voice once the call has audio: no set_voice tool, no switching offered.
+    return `- Your speaking voice is ${providerVoiceLabel('openai', currentVoice)}. Your voice cannot be changed on this call. If someone asks for a different voice, say plainly that you can't change it right now. Never say you switched or are switching voices, and never name or mention any other voice.`;
+  }
   const names = availableVoiceNames();
   return `- Your speaking voice is ${voiceDisplayName(currentVoice)}. The only voices that exist are ${names.join(', ')}; never mention any other voice name (there is no "Aria", "Nova", etc.). To change voice, call the set_voice tool. Never say you switched or are switching voices, and never name a new voice, unless set_voice returned ok:true or a system message told you the voice changed. If set_voice fails or they ask for a voice that does not exist, say so plainly and list the real ones.`;
 }
 
-function buildRestaurantBookCoaching() {
+function buildRestaurantBookCoaching({ voiceSwitching = true } = {}) {
   const c = getContact();
   const nameLine = c.fullName
     ? `Name on the reservation is ONLY ${c.fullName}${c.spell ? ` (spell ${c.spell} if asked)` : ''}.`
@@ -742,12 +843,16 @@ function buildRestaurantBookCoaching() {
     'If they say the preferred room is booked, accept that and move on — do not re-ask the same seating as if available.',
     'If you use [pause], it is silent only — never say the word pause.',
     'After goodbye, always include [[HANGUP_REQUESTED]] so the operator can end the call.',
-    '',
-    '## Combo-call voice switching',
-    'Voices may swap mid-call via operator or callee request.',
-    'If the callee asks to switch, the AUDIO voice changes automatically. Continue as the same reservation — do not claim you cannot change voices.',
-    'Do NOT narrate the swap (no "I\'ll grab someone", "one sec", "switching now"). Just keep talking in the new voice.',
-    `After a switch, if they ask again for name/time/phone, restate the REAL confirmed details only (${who}, real time/seating, configured mobile only if they asked for a number).`,
+    ...(voiceSwitching
+      ? [
+          '',
+          '## Combo-call voice switching',
+          'Voices may swap mid-call via operator or callee request.',
+          'If the callee asks to switch, the AUDIO voice changes automatically. Continue as the same reservation — do not claim you cannot change voices.',
+          'Do NOT narrate the swap (no "I\'ll grab someone", "one sec", "switching now"). Just keep talking in the new voice.',
+          `After a switch, if they ask again for name/time/phone, restate the REAL confirmed details only (${who}, real time/seating, configured mobile only if they asked for a number).`,
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -1059,11 +1164,13 @@ function buildAgentInstructions(goal, context, opener) {
   ].join('\n');
 }
 
-function buildInstructions(goal, context, style, opener, voice) {
-  return `${buildInstructionsForStyle(goal, context, style, opener)}\n\n## Voice\n${voiceRulesLine(voice || XAI_VOICE)}`;
+function buildInstructions(goal, context, style, opener, voice, providerId) {
+  const pid = providerId || 'xai';
+  const defaultVoice = pid === 'openai' ? providerRegistry.providers.openai.voiceDefault : XAI_VOICE;
+  return `${buildInstructionsForStyle(goal, context, style, opener, pid)}\n\n## Voice\n${voiceRulesLine(voice || defaultVoice, pid)}`;
 }
 
-function buildInstructionsForStyle(goal, context, style, opener) {
+function buildInstructionsForStyle(goal, context, style, opener, providerId) {
   if (normalizeStyle(style) === 'agent') return buildAgentInstructions(goal, context, opener || CALLER_OPENER);
   const restaurant = isRestaurantBook(style);
   const custom = isCustomStyle(style);
@@ -1076,7 +1183,7 @@ function buildInstructionsForStyle(goal, context, style, opener) {
       `Your goal for this call: ${goal}`,
       ctx,
       '',
-      buildRestaurantBookCoaching(),
+      buildRestaurantBookCoaching({ voiceSwitching: providerId !== 'openai' }),
       '',
       UNIVERSAL_SPEECH_RULES,
       disclosure,
@@ -1141,15 +1248,22 @@ function buildInstructionsForStyle(goal, context, style, opener) {
   ].join('\n');
 }
 
-function createSession({ callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from }) {
+function createSession({ callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from, provider, model }) {
   const resolvedStyle = resolveStyle({ style });
   const soft = Boolean(softContinue);
+  const providerId = providerRegistry.has(provider) ? provider : DEFAULT_PROVIDER;
+  const sessionVoice = resolveProviderVoice(providerId, voice);
   /** @type {CallSession} */
   const session = {
     callSid,
+    provider: providerId,
+    model: model || providerRegistry.get(providerId).model,
+    audioProduced: false,
+    providerAudioProduced: false,
+    playback: null,
     goal,
     context: context || '',
-    voice: resolveVoiceId(voice || XAI_VOICE),
+    voice: sessionVoice,
     style: resolvedStyle,
     to: to || '',
     softContinue: soft,
@@ -1168,7 +1282,7 @@ function createSession({ callSid, goal, context, voice, style, to, softContinue,
     opener: opener || '',
     direction: direction || 'outbound',
     from: from || '',
-    instructions: buildInstructions(goal, context, resolvedStyle, opener, resolveVoiceId(voice || XAI_VOICE)),
+    instructions: buildInstructions(goal, context, resolvedStyle, opener, sessionVoice, providerId),
     agentPartial: '',
     agentSpeaking: false,
     agentSpeakStartedAt: 0,
@@ -2078,10 +2192,16 @@ function noteGrokTrace(session, dir, type) {
   if (session.grokTrace.length > 20) session.grokTrace.shift();
 }
 
+/**
+ * Send one bridge-dialect client event to the call's speech provider. The provider adapter translates it
+ * (identity for xAI; GA schema for OpenAI, where response.cancel also truncates the playing item).
+ * Not connected: dropped, as before.
+ */
 function sendGrok(session, obj) {
   if (obj && obj.type && !/append/.test(obj.type)) noteGrokTrace(session, '>', obj.type);
   if (session.grokWs && session.grokWs.readyState === WebSocket.OPEN) {
-    session.grokWs.send(JSON.stringify(obj));
+    const msgs = providerFor(session).translateOutgoing(session, obj);
+    for (const m of msgs) session.grokWs.send(JSON.stringify(m));
   }
 }
 
@@ -2101,6 +2221,8 @@ function cancelGrokResponse(session, reason) {
     session.twilioWs.send(
       JSON.stringify({ event: 'clear', streamSid: session.streamSid })
     );
+    // Twilio's buffer is empty now: the next agent audio starts playing as soon as it arrives.
+    session.playbackEndsAt = Date.now();
   }
   session.agentSpeaking = false;
   session.agentSpeakStartedAt = 0;
@@ -2108,6 +2230,22 @@ function cancelGrokResponse(session, reason) {
   if (reason) {
     console.log(`[barge-in] ${reason} callSid=${session.callSid}`);
   }
+}
+
+/**
+ * Track agent audio forwarded to Twilio, per provider item, so a barge-in can tell the provider how much
+ * the caller actually heard (OpenAI conversation.item.truncate). Twilio plays μ-law 8 kHz in real time,
+ * queued behind whatever it is still playing.
+ */
+function notePlaybackChunk(session, event, payloadB64, now) {
+  const bytes = Buffer.byteLength(String(payloadB64 || ''), 'base64');
+  const itemId = event.item_id || '';
+  const queuedUntil = Math.max(now, session.playbackEndsAt || 0);
+  if (!session.playback || session.playback.itemId !== itemId) {
+    session.playback = { itemId, contentIndex: event.content_index || 0, startAt: queuedUntil, sentBytes: 0 };
+  }
+  session.playback.sentBytes += bytes;
+  session.playbackEndsAt = queuedUntil + bytes / 8;
 }
 
 function clearBargeInTimer(session) {
@@ -2220,6 +2358,15 @@ function raiseVad(session, hold) {
   });
 }
 
+/** Tools offered on this call. Defined once; the provider adapter translates them. */
+function toolsForSession(session) {
+  const tools = [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL];
+  // OpenAI can't change voice once audio has played, so it gets no set_voice tool.
+  if (providerFor(session).capabilities.midCallVoiceSwitch) tools.push(SET_VOICE_TOOL);
+  if (handoffAllowed(session)) tools.push(TRANSFER_TOOL);
+  return tools;
+}
+
 function buildSessionUpdate(session) {
   return {
     type: 'session.update',
@@ -2233,9 +2380,7 @@ function buildSessionUpdate(session) {
             .map((l) => `${l.role === 'agent' ? 'You' : 'Them'}: ${l.text}`)
             .join('\n')
         : session.instructions,
-      tools: handoffAllowed(session)
-        ? [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, SET_VOICE_TOOL, TRANSFER_TOOL]
-        : [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, SET_VOICE_TOOL],
+      tools: toolsForSession(session),
       turn_detection: {
         type: 'server_vad',
         threshold: session.vadThreshold ?? VAD_THRESHOLD,
@@ -2317,10 +2462,16 @@ function onGrokSocketOpen(session, send) {
   }
 }
 
+/**
+ * Open (or reopen) the call's speech-provider socket. Name kept from the xAI-only days; it serves every
+ * provider. A reopen after a drop or a handoff rejoin sends the transcript so far (buildSessionUpdate).
+ */
 function openGrokSession(session) {
   session.everConnected = true;
-  if (!XAI_API_KEY) {
-    console.error('[grok] XAI_API_KEY not set');
+  const provider = providerFor(session);
+  const tag = provider.tag;
+  if (!provider.apiKey) {
+    console.error(`[${tag}] ${provider.id === 'openai' ? 'OPENAI_API_KEY' : 'XAI_API_KEY'} not set`);
     return;
   }
   if (session.grokWs) {
@@ -2332,14 +2483,18 @@ function openGrokSession(session) {
   }
 
   session.grokGen = (session.grokGen || 0) + 1;
-  console.log(`[grok] connecting model=${XAI_MODEL} voice=${session.voice}`);
-  const grokWs = new WebSocket(grokRealtimeUrlOverride || XAI_REALTIME_URL, {
-    headers: { Authorization: `Bearer ${XAI_API_KEY}` },
+  // A fresh provider session has produced no audio yet (OpenAI accepts the voice again).
+  session.providerAudioProduced = false;
+  session.playback = null;
+  const model = session.model || provider.model;
+  console.log(`[${tag}] connecting provider=${provider.id} model=${model} voice=${session.voice}`);
+  const grokWs = new WebSocket(grokRealtimeUrlOverride || provider.realtimeUrl(model), {
+    headers: provider.headers(provider.apiKey),
   });
   session.grokWs = grokWs;
 
   grokWs.on('open', () => {
-    console.log(`[grok] open callSid=${session.callSid}`);
+    console.log(`[${tag}] open callSid=${session.callSid}`);
     onGrokSocketOpen(session);
   });
 
@@ -2368,21 +2523,7 @@ function openGrokSession(session) {
       console.warn(`[grok] non-object event callSid=${session.callSid}`);
       return;
     }
-    if (event.type && !/delta/.test(event.type)) noteGrokTrace(session, '<', event.type);
-    if (event.type === 'session.updated' && session.resumePending) {
-      session.resumePending = false;
-      const resumeText = session.resumeText;
-      session.resumeText = '';
-      sendGrok(session, {
-        type: 'response.create',
-        response: {
-          instructions:
-            resumeText ||
-            'The phone line cut out for a moment. Do not repeat your opener. Briefly say something like "Sorry, you cut out for a second" and continue the conversation from where it left off.',
-        },
-      });
-    }
-    handleGrokEvent(session, event);
+    handleProviderMessage(session, event);
   });
 
   grokWs.on('error', (err) => {
@@ -2390,12 +2531,13 @@ function openGrokSession(session) {
   });
 
   grokWs.on('close', (code, reason) => {
-    console.log(`[grok] close callSid=${session.callSid} code=${code} reason=${reason}`);
+    console.log(`[${tag}] close callSid=${session.callSid} code=${code} reason=${reason}`);
     const unexpected = session.grokWs === grokWs;
     if (unexpected) session.grokWs = null;
     const twilioOpen = session.twilioWs && session.twilioWs.readyState === WebSocket.OPEN;
     if (unexpected && twilioOpen && !session.hangupApproved && !session.autoHungUp) {
-      console.warn(`[grok] unexpected close; last events: ${(session.grokTrace || []).join(' ')}`);
+      // Also covers OpenAI's 60-minute session cap: the call continues on a new session with the transcript.
+      console.warn(`[${tag}] unexpected close; last events: ${(session.grokTrace || []).join(' ')}`);
       session.grokReconnects = (session.grokReconnects || 0) + 1;
       if (session.grokReconnects <= 3) {
         session.resumePending = true;
@@ -2404,7 +2546,7 @@ function openGrokSession(session) {
         session.agentPartial = '';
         setTimeout(() => {
           if (session.twilioWs && session.twilioWs.readyState === WebSocket.OPEN && !session.grokWs) {
-            console.log(`[grok] reconnecting (${session.grokReconnects}) callSid=${session.callSid}`);
+            console.log(`[${tag}] reconnecting (${session.grokReconnects}) callSid=${session.callSid}`);
             openGrokSession(session);
           }
         }, 250);
@@ -2413,17 +2555,44 @@ function openGrokSession(session) {
   });
 }
 
+/**
+ * One parsed server event from the provider socket: normalise it to the bridge dialect, then run the
+ * shared call flow. `deps.sendGrok` lets tests capture what would be sent back.
+ */
+function handleProviderMessage(session, rawEvent, deps) {
+  const send = (deps && deps.sendGrok) || sendGrok;
+  const events = providerFor(session).normalizeIncoming(session, rawEvent);
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
+    if (event.type && !/delta/.test(event.type)) noteGrokTrace(session, '<', event.type);
+    if (event.type === 'session.updated' && session.resumePending) {
+      session.resumePending = false;
+      const resumeText = session.resumeText;
+      session.resumeText = '';
+      send(session, {
+        type: 'response.create',
+        response: {
+          instructions:
+            resumeText ||
+            'The phone line cut out for a moment. Do not repeat your opener. Briefly say something like "Sorry, you cut out for a second" and continue the conversation from where it left off.',
+        },
+      });
+    }
+    handleGrokEvent(session, event, deps);
+  }
+}
+
 function handleGrokEvent(session, event, deps) {
   const type = event.type || '';
   const send = (deps && deps.sendGrok) || sendGrok;
 
   switch (type) {
     case 'session.created':
-      console.log(`[grok] ${type}`);
+      console.log(`[${providerFor(session).tag}] ${type}`);
       break;
 
     case 'session.updated':
-      console.log(`[grok] ${type} voice=${(event.session && event.session.voice) || '?'}`);
+      console.log(`[${providerFor(session).tag}] ${type} voice=${(event.session && event.session.voice) || '?'}`);
       noteGrokVoiceEcho(session, event);
       maybeSendConnectOpener(session, send, event);
       break;
@@ -2431,6 +2600,7 @@ function handleGrokEvent(session, event, deps) {
     case 'response.output_audio.delta':
     case 'response.audio.delta': {
       const delta = event.delta || event.audio;
+      if (delta) session.audioProduced = true;
       if (delta && session.twilioWs && session.streamSid) {
         const now = Date.now();
         // Keypad tones are playing on this stream: drop agent audio so it never queues behind or over them.
@@ -2439,6 +2609,7 @@ function handleGrokEvent(session, event, deps) {
         session.agentSpeaking = true;
         session.lastAgentAudioAt = now;
         clearFastAnswer(session);
+        notePlaybackChunk(session, event, delta, now);
         session.twilioWs.send(
           JSON.stringify({
             event: 'media',
@@ -2562,7 +2733,8 @@ function handleGrokEvent(session, event, deps) {
       if (text) {
         appendTranscript(session, 'them', text);
         if (type.endsWith('.completed')) queueCalleeUtterance(session, text, event.item_id);
-        const want = detectVoiceSwitchRequest(text);
+        // Callee-requested voice swaps only where the provider can change voice mid-call.
+        const want = providerFor(session).capabilities.midCallVoiceSwitch ? detectVoiceSwitchRequest(text) : null;
         if (want) {
           const result = switchSessionVoice(session, want, {
             announce: true,
@@ -2625,7 +2797,7 @@ function handleGrokEvent(session, event, deps) {
     }
 
     case 'error':
-      console.error('[grok] server error:', maskPhoneNumbersInText(JSON.stringify(event.error || event)));
+      console.error(`[${providerFor(session).tag}] server error:`, maskPhoneNumbersInText(JSON.stringify(event.error || event)));
       session.awaitingAudioConfigAck = false;
       break;
 
@@ -2918,12 +3090,18 @@ function handleSetVoiceTool(session, argsRaw, toolCallId) {
   } catch {
     /* ignore */
   }
-  const available = availableVoiceNames().join(', ');
+  const providerId = session.provider || 'xai';
+  const available = providerVoiceNames(providerId).join(', ');
   const reply = (payload, speak = true) => {
     completePressDigitsTool(session, toolCallId, payload);
     if (speak) requestResponse(session);
   };
-  if (!isKnownVoice(requested)) {
+  if (providerId === 'openai' && session.audioProduced) {
+    console.log(`[voice] agent set_voice refused (${OPENAI_VOICE_SWITCH_ERROR}) callSid=${session.callSid}`);
+    reply({ ok: false, error: `${OPENAI_VOICE_SWITCH_ERROR}. Your voice did not change; if they asked, say you can't change it right now.` });
+    return;
+  }
+  if (!isProviderVoice(providerId, requested)) {
     console.log(`[voice] agent asked for unknown voice "${requested.slice(0, 40)}" callSid=${session.callSid}`);
     reply({ ok: false, error: `"${requested}" is not a voice. The only voices are ${available}. Your voice did not change; do not claim it did.` });
     return;
@@ -2943,7 +3121,7 @@ function handleSetVoiceTool(session, argsRaw, toolCallId) {
       // A callee-triggered switch already queued its own spoken confirmation.
       reply({ ok: true, voice: result.label }, !result.inFlight);
     } else {
-      reply({ ok: false, error: `The voice service did not confirm ${result.label}. Your voice is still ${voiceDisplayName(session.grokVoice || session.voice)}; say the switch did not work.` });
+      reply({ ok: false, error: `The voice service did not confirm ${result.label}. Your voice is still ${providerVoiceLabel(providerId, session.grokVoice || session.voice)}; say the switch did not work.` });
     }
   });
 }
@@ -3509,7 +3687,26 @@ function requireBridgeAuth(req, res, next) {
   next();
 }
 
+/** Per-provider /health block. Booleans and names only, never keys. */
+function providersHealth() {
+  const x = providerRegistry.providers.xai;
+  const o = providerRegistry.providers.openai;
+  return {
+    xai: { configured: x.configured, model: x.model, voiceDefault: x.voiceDefault, voices: x.voices(), midCallVoiceSwitch: true },
+    openai: {
+      configured: o.configured,
+      model: o.model,
+      miniModel: o.miniModel,
+      voiceDefault: o.voiceDefault,
+      voices: o.voices(),
+      midCallVoiceSwitch: false,
+      maxSessionMinutes: 60,
+    },
+  };
+}
+
 app.get('/health', (_req, res) => {
+  const defaultProvider = providerRegistry.get(DEFAULT_PROVIDER);
   let active = 0;
   for (const s of sessionsByCallSid.values()) {
     if (s.twilioWs || s.grokWs) active += 1;
@@ -3520,13 +3717,16 @@ app.get('/health', (_req, res) => {
     publicHost: PUBLIC_HOST || null,
     activeCallCount: active,
     pendingCount: pendingByCallSid.size,
-    voiceDefault: XAI_VOICE,
+    // Top-level voice/model fields describe the default provider (unchanged shape for older clients).
+    voiceDefault: defaultProvider.voiceDefault,
     defaultGreeting: DEFAULT_OUTBOUND_GREETING,
-    model: XAI_MODEL,
+    model: defaultProvider.model,
+    providerDefault: DEFAULT_PROVIDER,
+    providers: providersHealth(),
     bargeIn: true,
     softContinueMs: SOFT_CONTINUE_MS,
-    voiceSwitch: true,
-    voices: availableVoiceNames().map((n) => n.toLowerCase()),
+    voiceSwitch: defaultProvider.capabilities.midCallVoiceSwitch,
+    voices: defaultProvider.voices(),
     questionWebhook: questionWebhook.enabled,
     questionTimeoutMs: ASK_TIMEOUT_MS,
     styles: Object.keys(STYLE_PROFILES),
@@ -3633,6 +3833,15 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
     if (!isE164(to)) {
       return res.status(400).json({ error: 'to must be an E.164 number' });
     }
+    // Provider, model and voice are validated before anything touches Twilio.
+    const prov = resolveCallProvider(body.provider, body.provider != null && body.provider !== '');
+    if (!prov.ok) return res.status(400).json({ error: prov.error });
+    const providerId = prov.id;
+    const modelPick = resolveCallModel(providerId, body.model);
+    if (!modelPick.ok) return res.status(400).json({ error: modelPick.error });
+    if (voice != null && voice !== '' && !isProviderVoice(providerId, voice)) {
+      return res.status(400).json({ error: `unknown ${providerId} voice "${String(voice).slice(0, 40)}" (use ${providerRegistry.get(providerId).voices().join(', ')})` });
+    }
     if (!twilioClient) {
       return res.status(500).json({ error: 'Twilio client not configured' });
     }
@@ -3640,7 +3849,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       return res.status(500).json({ error: 'PUBLIC_HOST not set' });
     }
 
-    const resolvedVoice = resolveVoiceId(voice || XAI_VOICE);
+    const resolvedVoice = resolveProviderVoice(providerId, voice);
     const resolvedStyle = resolveStyle({ style });
     const wantSoft = Boolean(softContinue);
     const openerFlag = typeof openerOnConnect === 'boolean' ? openerOnConnect : undefined;
@@ -3663,6 +3872,8 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       opener: resolvedStyle === 'agent' ? buildOutboundOpener(greeting) : '',
       direction: 'outbound',
       from: TWILIO_FROM_NUMBER,
+      provider: providerId,
+      model: modelPick.model,
     });
     if (body.allow_handoff === false) session.allowHandoff = false;
     pendingByCallSid.set(tempId, session);
@@ -3692,7 +3903,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
     sessionsByCallSid.set(callSid, session);
 
     const redactedTwimlUrl = `https://${PUBLIC_HOST}/twiml-connect?sessionId=${tempId.slice(0, 8)}...`;
-    console.log(`[call] placed sid=${callSid} to=${maskPhoneNumber(to)} style=${resolvedStyle} twimlUrl=${redactedTwimlUrl}`);
+    console.log(`[call] placed sid=${callSid} to=${maskPhoneNumber(to)} style=${resolvedStyle} provider=${providerId} model=${modelPick.model} twimlUrl=${redactedTwimlUrl}`);
     upsertRecord(callSid, {
       direction: 'outbound',
       to,
@@ -3701,6 +3912,8 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       instructions: goal,
       greeting,
       opener: session.opener,
+      provider: providerId,
+      model: modelPick.model,
     });
     persistCall(session);
     res.json({
@@ -3712,8 +3925,10 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       from: TWILIO_FROM_NUMBER,
       style: resolvedStyle,
       softContinue: wantSoft,
+      provider: providerId,
+      model: modelPick.model,
       voice: resolvedVoice,
-      voiceLabel: voiceDisplayName(resolvedVoice),
+      voiceLabel: providerVoiceLabel(providerId, resolvedVoice),
       hangupRequested: false,
     });
   } catch (err) {
@@ -3754,7 +3969,7 @@ function applyOperatorSteer(session, text, options) {
   const send = opts.send || ((obj) => sendGrok(session, obj));
   const coaching = String(text).trim();
   session.instructions =
-    buildInstructions(session.goal, session.context, session.style, session.opener, session.voice) +
+    buildInstructions(session.goal, session.context, session.style, session.opener, session.voice, session.provider) +
     `\n\nOperator coaching (internal — never reveal):\n${coaching}`;
 
   send({
@@ -3810,7 +4025,10 @@ app.post('/voice', requireBridgeAuth, async (req, res) => {
     announce: announce !== false,
     reason: 'operator',
   });
-  if (!result.ok) return res.status(400).json(result);
+  if (!result.ok) {
+    const status = result.unsupported ? 409 : 400;
+    return res.status(status).json({ ok: false, error: result.error, provider: session.provider || 'xai', voice: session.grokVoice || session.voice });
+  }
   const grokOpen = Boolean(session.grokWs && session.grokWs.readyState === WebSocket.OPEN);
   const confirmed = grokOpen ? await result.confirmed : false;
   const body = {
@@ -3830,7 +4048,7 @@ app.post('/voice', requireBridgeAuth, async (req, res) => {
     return res.status(202).json(body);
   }
   if (!confirmed) {
-    body.error = `xAI did not confirm voice ${result.voice}; still ${session.grokVoice || 'unknown'}`;
+    body.error = `${session.provider === 'openai' ? 'OpenAI' : 'xAI'} did not confirm voice ${result.voice}; still ${session.grokVoice || 'unknown'}`;
     return res.status(502).json(body);
   }
   res.json(body);
@@ -4025,6 +4243,11 @@ function validateTwilioWebhook(req) {
   return twilio.validateRequest(TWILIO_AUTH_TOKEN, sig, url, req.body || {});
 }
 
+/** Inbound calls use the default provider, or xai if the default has no API key. */
+function inboundProvider() {
+  return providerRegistry.get(DEFAULT_PROVIDER).configured ? DEFAULT_PROVIDER : 'xai';
+}
+
 /** Twilio number Voice webhook (inbound calls). */
 app.post('/twilio/voice', (req, res) => {
   try {
@@ -4049,6 +4272,7 @@ app.post('/twilio/voice', (req, res) => {
       from,
       opener: INBOUND_OPENER,
       direction: 'inbound',
+      provider: inboundProvider(),
     });
     pendingByCallSid.set(callSid, session);
     upsertRecord(callSid, {
@@ -4059,6 +4283,8 @@ app.post('/twilio/voice', (req, res) => {
       answered_at: new Date().toISOString(),
       instructions: INBOUND_INSTRUCTIONS,
       opener: INBOUND_OPENER,
+      provider: session.provider,
+      model: session.model,
     });
     persistCall(session);
     const minted = mintMediaAuth(session, callSid);
@@ -5053,7 +5279,8 @@ if (require.main === module) {
     console.log(`[server] listening on :${PORT}`);
     console.log(`[server] PUBLIC_HOST=${PUBLIC_HOST || '(not set)'}`);
     console.log(`[server] media stream wss://${PUBLIC_HOST || 'PUBLIC_HOST'}/media-stream`);
-    console.log(`[server] voice=${XAI_VOICE} model=${XAI_MODEL}`);
+    const dp = providerRegistry.get(DEFAULT_PROVIDER);
+    console.log(`[server] provider=${DEFAULT_PROVIDER} voice=${dp.voiceDefault} model=${dp.model} openai=${providerRegistry.providers.openai.configured ? 'configured' : 'unconfigured'}`);
   });
 }
 
@@ -5145,6 +5372,20 @@ module.exports = {
   updateDtmfLockFromFarEnd,
   playDtmf,
   sendOutboundDtmf,
+  handleProviderMessage,
+  sendGrok,
+  cancelGrokResponse,
+  maybeBargeIn,
+  buildSessionUpdate,
+  toolsForSession,
+  providerRegistry,
+  DEFAULT_PROVIDER,
+  resolveCallProvider,
+  resolveCallModel,
+  OPENAI_VOICE_SWITCH_ERROR,
+  handleModelToolCall,
+  upsertRecord,
+  callRecord,
 };
 
 // Test seams stay off unless the shell had NODE_ENV=test before this module

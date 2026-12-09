@@ -81,7 +81,9 @@ Body JSON:
 - `goal` (required) — what the voice agent should accomplish
 - `context` (optional)
 - `style` (optional) — `support` | `restaurant-book` | `custom`
-- `voice` (optional) — xAI voice id or alias
+- `voice` (optional) — voice of the chosen provider (xAI id or alias; OpenAI voice name). Unknown voices are 400
+- `provider` (optional) — `xai` or `openai` (default `VOICE_PROVIDER`). 400 if unknown or if that provider has no API key. Checked before Twilio is called
+- `model` (optional) — `"mini"` (openai: `OPENAI_REALTIME_MINI_MODEL`) or an explicit model id
 - `softContinue` (optional bool)
 - `openerOnConnect` (optional boolean) — omit to follow `DISABLE_OPENER_ON_CONNECT` (default: greet once). `false` skips that greeting. `true` forces it even when `DISABLE_OPENER_ON_CONNECT` is exactly `1`. Any other JSON type, including `"false"`, `0`, and `null`, is 400.
 
@@ -115,7 +117,35 @@ not connected yet (applied on connect), `502` if xAI did not confirm within 3 s 
 
 ### GET /health
 
-Liveness + config summary (no secrets). `mediaAuthDedicated` stays in this body so an operator can confirm a dedicated `MEDIA_STREAM_SECRET` is configured rather than the operator-key fallback, without revealing either secret. The value is only a boolean. It is true only when `BRIDGE_API_KEY` is set and `MEDIA_STREAM_SECRET` is non-empty after trim. Neither secret is included.
+Liveness + config summary (no secrets). `providerDefault` and `providers.{xai,openai}` (`configured`, `model`,
+`miniModel` for openai, `voiceDefault`, `voices`) describe the voice providers; the top-level `voiceDefault`, `model`,
+`voices` and `voiceSwitch` describe the default provider. `mediaAuthDedicated` stays in this body so an operator can confirm a dedicated `MEDIA_STREAM_SECRET` is configured rather than the operator-key fallback, without revealing either secret. The value is only a boolean. It is true only when `BRIDGE_API_KEY` is set and `MEDIA_STREAM_SECRET` is non-empty after trim. Neither secret is included.
+
+## Voice providers (xAI / OpenAI Realtime)
+
+The bridge speaks to one of two realtime speech-to-speech APIs per call. Code: `src/providers/` (`xai.js`, `openai.js`,
+`index.js`). The call flow in `src/server.js` is shared; each adapter translates client events out and normalises server
+events in, so a new provider is one more adapter.
+
+- **xAI Grok Voice** (`xai`, default): `wss://api.x.ai/v1/realtime?model=XAI_VOICE_MODEL`.
+- **OpenAI Realtime** (`openai`): GA API over WebSocket, `wss://api.openai.com/v1/realtime?model=OPENAI_REALTIME_MODEL`,
+  `Authorization: Bearer OPENAI_API_KEY`, no `OpenAI-Beta` header. Session config uses the GA nested schema
+  (`session.type:"realtime"`, `output_modalities:["audio"]`, `audio.input.format/turn_detection/transcription`,
+  `audio.output.format/voice`). Audio is `audio/pcmu` both ways, so Twilio's 8 kHz μ-law passes through with no resampling.
+
+Differences that matter on calls:
+
+- **Voice is fixed once the agent has spoken** on OpenAI. `POST /voice` returns 409 `voice switching is not supported mid-call
+  on openai` after the first audio (before that it works), the agent gets no `set_voice` tool, and its prompt says the voice
+  can't be changed.
+- **60-minute session cap** on OpenAI. When OpenAI closes the socket the bridge reconnects with the transcript so far, like any
+  unexpected close (up to 3 per call), and the agent carries on without repeating its opener.
+- **Barge-in:** both providers get `response.cancel` and Twilio's buffer is cleared; on OpenAI the bridge also sends
+  `conversation.item.truncate` for the playing assistant item at the milliseconds the caller actually heard (estimated from
+  the μ-law bytes sent and Twilio's real-time playback), so the model's memory matches what was said.
+
+Everything else (opener and menu hold, IVR/DTMF in-band tones, `/say` notes and URGENT, `ask_assistant`, handoff and rejoin,
+`[[HANGUP_REQUESTED]]` / `AUTO_HANGUP`, transcripts and SSE events) is provider-agnostic. Call records store `provider` and `model`.
 
 ## Security
 
@@ -228,6 +258,14 @@ Media-stream HMAC uses `MEDIA_STREAM_SECRET` when that value is non-empty after 
 | `XAI_VOICE` | Default TTS voice id or alias | `rex` |
 | `GROK_VOICE` | Fallback when `XAI_VOICE` is unset | unset |
 | `XAI_VOICE_MODEL` | Realtime model query parameter | `grok-voice-latest` |
+| `VOICE_PROVIDER` | Default speech provider: `xai` or `openai`. Anything else warns and uses `xai` | `xai` |
+| `OPENAI_API_KEY` | OpenAI API key. Unset = openai provider unconfigured (one startup warning; xai unchanged) | unset |
+| `OPENAI_REALTIME_MODEL` | OpenAI Realtime model (GA API) | `gpt-realtime-2.1` |
+| `OPENAI_REALTIME_MINI_MODEL` | Model used for `"model":"mini"` on `POST /call` | `gpt-realtime-2.1-mini` |
+| `OPENAI_VOICE` | Default OpenAI voice: `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin`, `cedar` | `marin` |
+| `OPENAI_TRANSCRIBE_MODEL` | Input transcription model for the callee's speech | `gpt-4o-mini-transcribe` |
+| `OPENAI_TURN_DETECTION` | `server_vad` (uses the `VAD_*` thresholds) or `semantic_vad` | `server_vad` |
+| `OPENAI_VAD_EAGERNESS` | `semantic_vad` eagerness: `low`, `medium`, `high`, `auto` | `auto` |
 | `VOICE_ALIASES` | JSON object merged over built-in aliases (`ara`, `eve`, `rex`, `sal`) | unset |
 | `PORT` | HTTP listen port | `3000` |
 | `NODE_ENV` | Exactly `test` in the shell, captured before dotenv, exports `setTwilioClientForTests` and `setGrokRealtimeUrlForTests`. Any other value, including unset, omits them from the module export. **Never set `NODE_ENV=test` in `.env`.** Only dotenv's `config` (via `-r`, `--require`, or `--import` in `execArgv` or `NODE_OPTIONS`) and Node's `--env-file*` flags (`--env-file` and `--env-file-if-exists`, in `execArgv` only; Node rejects them in `NODE_OPTIONS`) are detected and refuse test-hook export. `--env-file-if-exists` only refuses when the target file exists. Other preload packages and launchers that inject `.env` before node starts can't be told apart from the shell. Leave unset for a normal run | unset |

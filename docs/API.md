@@ -5,7 +5,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 
 | Method and path | Body | Returns |
 | --- | --- | --- |
-| `POST /call` | `{to, instructions, greeting?, voice?, allow_handoff?}`; `to` in E.164; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, ...}` |
+| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?}`; `to` in E.164; `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
 | `GET /calls/{call_id}` | | Call record (below) |
 | `GET /calls?limit=20` | | Recent calls, newest first, without transcripts |
 | `POST /calls/{call_id}/end` | | `{ok, call_id}`; hangs up |
@@ -14,12 +14,30 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 | `POST /calls/{call_id}/answer` | `{question_id, answer}` | `{ok}`; 404 unknown question, 409 already answered or timed out |
 | `POST /calls/{call_id}/dtmf` | `{digits}`: 1-32 of `0-9 * # A-D`, `w` = 0.5 s pause, `W` = 1 s pause | `{ok, call_id, digits, durationMs}` once the tones have played. 400 bad digits, 404 unknown call, 409 not live / media not ready / tones already playing |
 | `POST /calls/{call_id}/transfer` | `{reason?}` | `{ok, status:"connecting"}`; hands the call to `OWNER_PHONE`. 409 if not live or handoff is off |
-| `GET /health` | | Public status, no secrets |
+| `GET /health` | | Public status, no secrets (below) |
 | `POST /twilio/voice` | Twilio webhook | TwiML; set as the number's Voice URL (inbound calls) |
 | `POST /twilio/status` | Twilio webhook | 204; status callback |
 | `POST /twilio/whisper`, `POST /twilio/handoff-result` | Twilio webhooks | Used during a handoff |
 
 Upstream routes still work: `/steer`, `/voice`, `/transcript`, `/hangup` (see [CONFIGURATION.md](CONFIGURATION.md)).
+
+## Health
+
+`GET /health` keeps its original fields; `voiceDefault`, `model`, `voices` and `voiceSwitch` describe the default provider.
+Provider fields:
+
+```json
+{
+  "providerDefault": "xai",
+  "providers": {
+    "xai": {"configured": true, "model": "grok-voice-latest", "voiceDefault": "rex", "voices": ["ara","eve","rex","sal"], "midCallVoiceSwitch": true},
+    "openai": {"configured": false, "model": "gpt-realtime-2.1", "miniModel": "gpt-realtime-2.1-mini", "voiceDefault": "marin",
+               "voices": ["alloy","ash","ballad","coral","echo","sage","shimmer","verse","marin","cedar"], "midCallVoiceSwitch": false, "maxSessionMinutes": 60}
+  }
+}
+```
+
+`configured` means the API key is set; keys are never shown.
 
 ## Opener
 
@@ -49,6 +67,8 @@ deflects honestly ("I'm Robin, Alex's assistant, I'm calling on Alex's behalf", 
   "duration_seconds": 42,
   "instructions": "…",
   "greeting": "…",
+  "provider": "xai",
+  "model": "grok-voice-latest",
   "transcript": [
     {"type": "utterance", "speaker": "agent", "text": "Hi there, this is Robin, Alex's assistant. …", "at": "…"},
     {"type": "utterance", "speaker": "callee", "text": "Sure, go ahead.", "at": "…"},
@@ -82,7 +102,7 @@ the agent starts replying.
 
 ## Private notes (`/say`)
 
-The note is injected into the live Grok Voice session as a system message. The agent is told never to read it aloud, quote it
+The note is injected into the live voice session (xAI or OpenAI) as a system message. The agent is told never to read it aloud, quote it
 or mention it, and applies it on its next turn. A note starting with `URGENT:` interrupts the agent and gets an immediate
 response.
 
@@ -109,7 +129,7 @@ The bridge emits a `question` event and waits `QUESTION_TIMEOUT_MS` (default 90 
 
 Keys are sent **in-band**: the bridge synthesises the DTMF tones as 8 kHz μ-law and writes them into the same Twilio Media
 Stream the agent talks on. The call is not redirected, so the Grok session, the stream and the transcript continue. While the
-tones play, agent audio is cancelled and suppressed so it can't overlap them. Each press appears in the transcript as an
+tones play, agent audio is cancelled and suppressed so it can't overlap them. This works the same on both providers. Each press appears in the transcript as an
 `agent` line `[DTMF sent 2]` (or `[DTMF sent 2 (operator)]`) and as a `dtmf` stream event.
 
 - **The voice agent** has a `press_digits(digits)` tool. For "press N for X" menus it may only press a key the menu announced
@@ -122,9 +142,23 @@ tones play, agent audio is cancelled and suppressed so it can't overlap them. Ea
 
 ## Voices
 
-Built-in voices are `ara`, `eve`, `rex`, `sal` (plus `VOICE_ALIASES`); the default is `XAI_VOICE`, else `rex`. Switch with `voice` on
+**xAI:** built-in voices are `ara`, `eve`, `rex`, `sal` (plus `VOICE_ALIASES`); the default is `XAI_VOICE`, else `rex`. Switch with `voice` on
 `POST /call`, `POST /voice {callSid, voice}` mid-call, or by asking the agent (it has a `set_voice` tool limited to the real
 voices and is told never to claim a switch the tool didn't confirm).
+
+**OpenAI:** `alloy`, `ash`, `ballad`, `coral`, `echo`, `sage`, `shimmer`, `verse`, `marin`, `cedar`; the default is `OPENAI_VOICE`,
+else `marin`. Pick it with `voice` on `POST /call`. OpenAI cannot change the voice once the session has produced audio, so on
+an openai call `POST /voice` returns **409** `{"error":"voice switching is not supported mid-call on openai"}` (it only works
+before the agent has spoken), the agent has no `set_voice` tool, and its prompt says the voice can't be changed.
+
+## Providers
+
+`provider` on `POST /call` (or `VOICE_PROVIDER`) picks the speech-to-speech model: `xai` (Grok Voice) or `openai` (Realtime,
+GA API over WebSocket, `audio/pcmu` both ways so Twilio's 8 kHz μ-law passes through untouched). All endpoints, events and
+the call record look the same on both; the record has `provider` and `model`. Differences: the voice switching rule above, and
+OpenAI sessions last at most 60 minutes, after which the bridge reconnects with the transcript (as it does for any unexpected
+socket close, up to 3 times per call). On barge-in the bridge clears Twilio's buffer, cancels the response and, on OpenAI,
+truncates the assistant item at the milliseconds the caller actually heard so the model's memory matches the audio.
 
 ## Handoff to a human
 

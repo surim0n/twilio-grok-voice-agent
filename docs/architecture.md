@@ -25,7 +25,8 @@
                     | continue, steer  |
                     +--------+---------+
                              |
-              xAI Grok Voice realtime WSS (PCMU)
+       provider adapter (src/providers): xAI Grok Voice
+       or OpenAI Realtime GA, realtime WSS (PCMU)
                              v
                       +-------------+
                       | Grok Voice  |

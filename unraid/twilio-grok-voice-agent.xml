@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/surim0n/twilio-grok-voice-agent/issues</Support>
   <Project>https://github.com/surim0n/twilio-grok-voice-agent</Project>
-  <Overview>Give your AI agents a phone. Bridges a Twilio number to xAI Grok Voice realtime: place and answer calls, live transcript stream (SSE), private mid-call notes, and an ask_assistant tool your agent answers while the caller holds. Needs a public HTTPS hostname (e.g. a Cloudflare Tunnel public hostname pointing at http://[IP]:3000) and the Twilio number's Voice webhook set to https://PUBLIC_HOST/twilio/voice.</Overview>
+  <Overview>Give your AI agents a phone. Bridges a Twilio number to xAI Grok Voice or OpenAI Realtime (speech-to-speech): place and answer calls, live transcript stream (SSE), private mid-call notes, and an ask_assistant tool your agent answers while the caller holds. Needs a public HTTPS hostname (e.g. a Cloudflare Tunnel public hostname pointing at http://[IP]:3000) and the Twilio number's Voice webhook set to https://PUBLIC_HOST/twilio/voice.</Overview>
   <Category>Network:Voip Tools:</Category>
   <WebUI>http://[IP]:[PORT:3000]/health</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/surim0n/twilio-grok-voice-agent/main/unraid/twilio-grok-voice-agent.xml</TemplateURL>
@@ -23,7 +23,12 @@
   <Config Name="Twilio Account SID" Target="TWILIO_ACCOUNT_SID" Default="" Mode="" Description="Twilio Console home page (starts with AC)" Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="Twilio Auth Token" Target="TWILIO_AUTH_TOKEN" Default="" Mode="" Description="Also validates Twilio webhook signatures" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="Twilio Number" Target="TWILIO_NUMBER" Default="" Mode="" Description="Your Twilio voice number in E.164, e.g. +14165550100" Type="Variable" Display="always" Required="true" Mask="false"/>
-  <Config Name="xAI API Key" Target="XAI_API_KEY" Default="" Mode="" Description="From console.x.ai (API credit required; a Grok subscription is not enough)" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="xAI API Key" Target="XAI_API_KEY" Default="" Mode="" Description="From console.x.ai (API credit required; a Grok subscription is not enough). Needed for the xai provider" Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="Voice provider" Target="VOICE_PROVIDER" Default="xai" Mode="" Description="Default speech provider: xai or openai (per call: POST /call provider)" Type="Variable" Display="always" Required="false" Mask="false">xai</Config>
+  <Config Name="OpenAI API Key" Target="OPENAI_API_KEY" Default="" Mode="" Description="Optional. Enables the openai provider (OpenAI Realtime). Empty = openai off" Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="OpenAI realtime model" Target="OPENAI_REALTIME_MODEL" Default="gpt-realtime-2.1" Mode="" Description="OpenAI Realtime model (model: mini on /call uses OPENAI_REALTIME_MINI_MODEL)" Type="Variable" Display="advanced" Required="false" Mask="false">gpt-realtime-2.1</Config>
+  <Config Name="OpenAI mini model" Target="OPENAI_REALTIME_MINI_MODEL" Default="gpt-realtime-2.1-mini" Mode="" Description="Cheaper model selected with model: mini" Type="Variable" Display="advanced" Required="false" Mask="false">gpt-realtime-2.1-mini</Config>
+  <Config Name="OpenAI voice" Target="OPENAI_VOICE" Default="marin" Mode="" Description="alloy, ash, ballad, coral, echo, sage, shimmer, verse, marin, cedar (fixed once the agent has spoken)" Type="Variable" Display="advanced" Required="false" Mask="false">marin</Config>
   <Config Name="Bridge Token" Target="BRIDGE_TOKEN" Default="" Mode="" Description="Bearer token for the API. Generate with: openssl rand -hex 32" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="Public Host" Target="PUBLIC_HOST" Default="" Mode="" Description="Public hostname without https://, e.g. calls.example.com" Type="Variable" Display="always" Required="true" Mask="false"/>
   <Config Name="Owner Name" Target="OWNER_NAME" Default="" Mode="" Description="Who the agent calls for. Outbound calls open: 'Hi there, I'm calling on behalf of OWNER_NAME.' (or 'Hi there, this is AGENT_NAME, OWNER_FIRST_NAME's assistant.' if Agent Name is set)" Type="Variable" Display="always" Required="true" Mask="false"/>

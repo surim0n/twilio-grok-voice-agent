@@ -5,7 +5,7 @@ agent's secret store, never in chat or logs.
 
 ## Tools you have
 
-- `POST BASE/call` with `{"to": "+E164", "instructions": "<the task, with every fact the voice agent may need>", "greeting": "<one short opening sentence>"}` → returns `call_id`.
+- `POST BASE/call` with `{"to": "+E164", "instructions": "<the task, with every fact the voice agent may need>", "greeting": "<one short opening sentence>"}` → returns `call_id`. Optional `"provider": "openai"` (or `"xai"`, the usual default) picks the voice API, and `"model": "mini"` the cheaper OpenAI model; on OpenAI calls the voice can't be changed once the agent has spoken.
 - `GET BASE/calls/{call_id}/stream` (SSE) to follow the call live.
 - `POST BASE/calls/{call_id}/say` with `{"note": "..."}` to steer privately. Prefix `URGENT:` only to interrupt.
 - `POST BASE/calls/{call_id}/answer` with `{"question_id": "...", "answer": "..."}` when a `question` event arrives. You have 90 seconds (`QUESTION_TIMEOUT_MS`). If `QUESTION_WEBHOOK_URL` is set the question is also POSTed to you.

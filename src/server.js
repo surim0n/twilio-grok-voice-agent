@@ -21,6 +21,7 @@ const net = require('net');
 const express = require('express');
 const WebSocket = require('ws');
 const twilio = require('twilio');
+const { buildQuestionPayload, createQuestionWebhook } = require('./question-webhook');
 
 const PORT = Number(process.env.PORT || 3000);
 const OWNER_DISPLAY_NAME = String(process.env.OWNER_NAME || 'the owner').trim();
@@ -28,6 +29,35 @@ const OWNER_FIRST_NAME = OWNER_DISPLAY_NAME.split(/\s+/)[0];
 /** Who the voice agent's ask_assistant tool and /say notes come from (the operator's text-side assistant). */
 const OPERATOR_LABEL = String(process.env.OPERATOR_LABEL || '').trim() ||
   (OWNER_DISPLAY_NAME === 'the owner' ? "the owner's assistant" : `${OWNER_FIRST_NAME}'s assistant`);
+/**
+ * Optional spoken name for the voice agent (empty = no name). With a name it introduces itself as
+ * "<AGENT_NAME>, <owner>'s assistant"; without one, as "<owner>'s assistant".
+ */
+const AGENT_NAME = String(process.env.AGENT_NAME || '').trim();
+/** How the agent describes its role out loud. Built from OWNER_NAME, not OPERATOR_LABEL (that names the text-side helper). */
+const AGENT_ROLE = OWNER_DISPLAY_NAME === 'the owner' ? "the owner's assistant" : `${OWNER_FIRST_NAME}'s assistant`;
+/** How the agent introduces itself: "Alex, Sam's assistant" with a name, "Sam's assistant" without. */
+const AGENT_INTRO = AGENT_NAME ? `${AGENT_NAME}, ${AGENT_ROLE}` : AGENT_ROLE;
+
+/**
+ * Default first line on outbound calls. OUTBOUND_GREETING overrides it verbatim. Otherwise:
+ *   with AGENT_NAME:    "Hi there, this is Alex, Sam's assistant."  (no owner: "Hi there, this is Alex.")
+ *   without AGENT_NAME: "Hi there, I'm calling on behalf of Sam Example."  (no owner: "... of the owner.")
+ */
+function buildDefaultOutboundGreeting({ override = '', agentName = '', ownerName = '' } = {}) {
+  const custom = String(override || '').trim();
+  if (custom) return custom;
+  const agent = String(agentName || '').trim();
+  const owner = String(ownerName || '').trim();
+  const first = owner ? owner.split(/\s+/)[0] : '';
+  if (agent) return first ? `Hi there, this is ${agent}, ${first}'s assistant.` : `Hi there, this is ${agent}.`;
+  return `Hi there, I'm calling on behalf of ${owner || 'the owner'}.`;
+}
+const DEFAULT_OUTBOUND_GREETING = buildDefaultOutboundGreeting({
+  override: process.env.OUTBOUND_GREETING,
+  agentName: AGENT_NAME,
+  ownerName: process.env.OWNER_NAME,
+});
 const DATA_DIR = String(process.env.DATA_DIR || '/data').trim();
 /** E.164 number the agent hands calls off to (transfer_to_owner tool and POST /calls/{id}/transfer). Empty = no handoff. */
 const OWNER_PHONE = String(process.env.OWNER_PHONE || '').trim();
@@ -241,11 +271,13 @@ function logTwilioJsonParseError(session, err) {
 
 /** Optional JSON map of alias → voice id, e.g. {"my-voice":"abc123","clone":"xyz"} */
 function loadVoiceAliases() {
+  // xAI built-in voices. Ids are case-insensitive on xAI's side; keep them lowercase so
+  // /health, logs and session.updated echoes compare cleanly.
   const builtIn = {
     ara: 'ara',
-    eve: 'Eve',
-    rex: 'Rex',
-    sal: 'Sal',
+    eve: 'eve',
+    rex: 'rex',
+    sal: 'sal',
   };
   const raw = process.env.VOICE_ALIASES;
   if (!raw) return builtIn;
@@ -266,8 +298,8 @@ function loadVoiceAliases() {
 const VOICE_ALIASES = loadVoiceAliases();
 
 function resolveVoiceId(requested) {
-  const raw = String(requested || process.env.XAI_VOICE || process.env.GROK_VOICE || 'ara').trim();
-  if (!raw) return 'ara';
+  const raw = String(requested || process.env.XAI_VOICE || process.env.GROK_VOICE || 'rex').trim();
+  if (!raw) return 'rex';
   const key = raw.toLowerCase().replace(/\s+/g, '-');
   if (VOICE_ALIASES[key]) return VOICE_ALIASES[key];
   // Case-insensitive lookup
@@ -275,6 +307,25 @@ function resolveVoiceId(requested) {
     if (alias.toLowerCase() === key) return id;
   }
   return raw;
+}
+
+/** True when `requested` names a built-in voice or a VOICE_ALIASES entry (by alias or id). */
+function isKnownVoice(requested) {
+  const key = String(requested || '').trim().toLowerCase().replace(/\s+/g, '-');
+  if (!key) return false;
+  for (const [alias, id] of Object.entries(VOICE_ALIASES)) {
+    if (alias.toLowerCase() === key || String(id).toLowerCase() === key) return true;
+  }
+  return false;
+}
+
+/** Spoken names of every voice the agent may use, e.g. ["Ara", "Eve", "Rex", "Sal"]. */
+function availableVoiceNames() {
+  return [...new Set(Object.values(VOICE_ALIASES).map((id) => voiceDisplayName(id)))];
+}
+
+function sameVoice(a, b) {
+  return Boolean(a) && Boolean(b) && String(a).toLowerCase() === String(b).toLowerCase();
 }
 
 function voiceDisplayName(voiceId) {
@@ -314,45 +365,102 @@ function detectVoiceSwitchRequest(text) {
   return null;
 }
 
-function switchSessionVoice(session, requested, { announce = true, reason = 'api' } = {}) {
+/**
+ * Change the realtime voice. session.voice is what we asked for; session.grokVoice is what xAI
+ * last confirmed in a session.updated echo (xAI silently ignores unknown voice ids and keeps the
+ * old one, and sendGrok drops messages while the socket is reconnecting). A switch only counts
+ * once the echo matches; otherwise session.voice is rolled back to the confirmed voice.
+ *
+ * Returns synchronously; `result.confirmed` is a Promise<boolean> that settles on the echo
+ * (or after VOICE_CONFIRM_MS).
+ */
+const VOICE_CONFIRM_MS = 3000;
+
+function switchSessionVoice(session, requested, { announce = true, reason = 'api', send } = {}) {
   if (!session) return { ok: false, error: 'no session' };
+  const emit = send || sendGrok;
   const next = resolveVoiceId(requested);
-  const prev = session.voice;
   if (!next) return { ok: false, error: 'voice required' };
-  if (next === prev) {
-    return { ok: true, unchanged: true, voice: next, label: voiceDisplayName(next) };
+  const prev = session.grokVoice || session.voice;
+  const label = voiceDisplayName(next);
+
+  // Already confirmed by xAI: nothing to do.
+  if (sameVoice(next, session.voice) && sameVoice(next, session.grokVoice)) {
+    return { ok: true, unchanged: true, voice: next, previous: prev, label, confirmed: Promise.resolve(true) };
+  }
+  // Same switch already in flight (callee partial transcripts repeat "switch to Rex" several times).
+  if (sameVoice(next, session.voice) && session.voicePending && sameVoice(session.voicePending.voice, next)) {
+    return { ok: true, unchanged: true, inFlight: true, voice: next, previous: prev, label, confirmed: session.voicePending.promise };
   }
 
   clearSoftContinue(session);
   clearBargeInTimer(session);
-  cancelGrokResponse(session, `voice-switch:${reason}`);
+  if (announce) cancelGrokResponse(session, `voice-switch:${reason}`);
 
   session.voice = next;
   session.bargeInSuppressedUntil = Date.now() + 1000;
-  sendGrok(session, {
-    type: 'session.update',
-    session: { voice: next },
+  const confirmed = awaitVoiceConfirm(session, next);
+  const pending = { voice: next, promise: confirmed };
+  session.voicePending = pending;
+  confirmed.then(() => {
+    if (session.voicePending === pending) session.voicePending = null;
   });
+  emit(session, { type: 'session.update', session: { voice: next } });
 
-  console.log(
-    `[voice] switch ${prev} -> ${next} (${voiceDisplayName(next)}) callSid=${session.callSid} reason=${reason}`
-  );
+  console.log(`[voice] switch ${prev} -> ${next} (${label}) callSid=${session.callSid} reason=${reason}`);
 
   if (announce) {
-    const label = voiceDisplayName(next);
     const contactHint = contactCoachHint();
-    sendGrok(session, {
+    emit(session, {
       type: 'response.create',
       response: {
-        instructions: `The phone voice just switched to ${label}. Continue the SAME call naturally in this voice. Do NOT say you will grab/get/switch to someone, do not say "one sec," do not explain technology. At most a tiny "sure." If they just asked for name, time, seating, or phone, answer with REAL details only from the goal/context/contact rules — never invent names or phone numbers.${contactHint}`,
+        instructions: `Your speaking voice just changed to ${label}. If they asked for it, confirm in a couple of words (for example "Sure, this is ${label}."). Never mention any other voice name. Continue the SAME call naturally in this voice. Do NOT say you will grab/get/switch to someone, do not say "one sec," do not explain technology. If they just asked for name, time, seating, or phone, answer with REAL details only from the goal/context/contact rules — never invent names or phone numbers.${contactHint}`,
       },
     });
   }
 
-  return { ok: true, voice: next, previous: prev, label: voiceDisplayName(next) };
+  return { ok: true, voice: next, previous: prev, label, confirmed };
 }
 
-const XAI_VOICE = resolveVoiceId(process.env.XAI_VOICE || process.env.GROK_VOICE || 'ara');
+/** Resolves true when xAI echoes `voice` in session.updated, false on timeout or a different echo after the deadline. */
+function awaitVoiceConfirm(session, voice) {
+  if (!session.voiceWaiters) session.voiceWaiters = [];
+  return new Promise((resolve) => {
+    const w = { voice, resolve, timer: null };
+    w.timer = setTimeout(() => {
+      session.voiceWaiters = (session.voiceWaiters || []).filter((x) => x !== w);
+      if (sameVoice(session.voice, voice) && !sameVoice(session.grokVoice, voice)) {
+        console.warn(
+          `[voice] xAI did not confirm ${voice} within ${VOICE_CONFIRM_MS}ms; still ${session.grokVoice || 'unknown'} callSid=${session.callSid}`
+        );
+        // Roll back to what the caller actually hears, so /voice and the tool can retry.
+        if (session.grokVoice) session.voice = session.grokVoice;
+      }
+      resolve(sameVoice(session.grokVoice, voice));
+    }, VOICE_CONFIRM_MS);
+    if (typeof w.timer.unref === 'function') w.timer.unref();
+    session.voiceWaiters.push(w);
+  });
+}
+
+/** Called for every session.updated from xAI. */
+function noteGrokVoiceEcho(session, event) {
+  const echoed = event && event.session && event.session.voice;
+  if (!echoed) return;
+  session.grokVoice = String(echoed);
+  const waiters = session.voiceWaiters || [];
+  session.voiceWaiters = waiters.filter((w) => {
+    if (!sameVoice(w.voice, echoed)) return true;
+    clearTimeout(w.timer);
+    w.resolve(true);
+    return false;
+  });
+}
+
+const XAI_VOICE = resolveVoiceId(process.env.XAI_VOICE || process.env.GROK_VOICE || 'rex');
+if (!isKnownVoice(XAI_VOICE)) {
+  console.warn(`[warn] XAI_VOICE=${XAI_VOICE} is not a built-in voice or VOICE_ALIASES entry; xAI ignores unknown ids`);
+}
 const XAI_MODEL = process.env.XAI_VOICE_MODEL || 'grok-voice-latest';
 const XAI_REALTIME_URL = `wss://api.x.ai/v1/realtime?model=${encodeURIComponent(XAI_MODEL)}`;
 let grokRealtimeUrlOverride = '';
@@ -445,26 +553,32 @@ function buildCallerOpener() {
   if (custom) return custom;
   const owner = String(process.env.OWNER_NAME || '').trim();
   const org = String(process.env.OWNER_ORG || '').trim();
-  if (owner && org) {
-    return `Hi, I'm calling from ${owner}'s office at ${org}, I'm their AI assistant. Who am I speaking with?`;
+  const first = owner ? owner.split(/\s+/)[0] : '';
+  if (AGENT_NAME) {
+    if (first && org) return `Hi there, this is ${AGENT_NAME}, ${first}'s assistant at ${org}. Who am I speaking with?`;
+    if (first) return `Hi there, this is ${AGENT_NAME}, ${first}'s assistant. Who am I speaking with?`;
+    if (org) return `Hi there, this is ${AGENT_NAME}, calling from ${org}. Who am I speaking with?`;
+    return `Hi there, this is ${AGENT_NAME}, calling on behalf of the office. Who am I speaking with?`;
   }
-  if (owner) {
-    return `Hi, I'm calling from ${owner}'s office, I'm their AI assistant. Who am I speaking with?`;
-  }
-  if (org) {
-    return `Hi, I'm calling from ${org}, I'm an AI assistant. Who am I speaking with?`;
-  }
-  return "Hi, I'm an AI assistant calling on behalf of the office. Who am I speaking with?";
+  if (first && org) return `Hi there, this is ${first}'s assistant at ${org}. Who am I speaking with?`;
+  if (first) return `Hi there, this is ${first}'s assistant. Who am I speaking with?`;
+  if (org) return `Hi there, I'm calling from ${org}. Who am I speaking with?`;
+  return "Hi there, I'm calling on behalf of the office. Who am I speaking with?";
 }
 
 const CALLER_OPENER = buildCallerOpener();
+
+/** Matches a self-introduction without a name: "this is Sam's assistant", "I'm calling on behalf of …". */
+const ROLE_INTRO_RE = /\b(?:this is|i'?m|it'?s|you'?ve reached)\s+(?:\S+'s\s+|the\s+|an?\s+)?assistant\b|\bcalling on behalf of\b/i;
 
 function openerAlreadySpoken(text) {
   const s = String(text || '');
   if (!s) return false;
   if (new RegExp(escapeRegExp(CALLER_OPENER), 'i').test(s)) return true;
-  if (/i'?m an AI assistant calling on behalf of the office/i.test(s)) return true;
-  if (/calling from .{2,80}/i.test(s) && /i'?m (?:his|her|their) AI assistant/i.test(s)) return true;
+  if (!AGENT_NAME) return ROLE_INTRO_RE.test(s);
+  const name = escapeRegExp(AGENT_NAME);
+  if (new RegExp(`\\b(?:this is|i'?m|it'?s)\\s+${name}\\b`, 'i').test(s)) return true;
+  if (new RegExp(`\\b${name}\\s+here\\b`, 'i').test(s)) return true;
   return false;
 }
 
@@ -479,7 +593,7 @@ const UNIVERSAL_SPEECH_RULES = [
   'To press keys on an automated telephone menu, first say a short line naming the choice, for example "Pressing zero for the operator" or "Pressing one for English", then immediately call the press_digits tool with that key. Spoken confirmation of the key is required. Do not give a long narration.',
   'Use press_digits only while an automated menu is speaking. After any keypress, wait for a new menu prompt before pressing again. Once a person is on the line (for example a "good morning" greeting, or a question such as "did you press zero?"), never press keys again. Answer them and use the reception script.',
   'If the menu offers an operator, switchboard, or receptionist option (often 0), prefer that. Otherwise prefer the announced English option. Only press a digit that the menu actually announced. If the menu says to hold or stay on the line and there is no operator or English option, hold silently and never invent a digit.',
-  'Never call press_digits with only pauses such as "w" or "W". Only call it with an actual announced key (0-9, *, #, A-D). Pauses may be used only together with a real key.',
+  'Never call press_digits with only pauses such as "w" or "W". Only call it with an actual announced key (0-9, *, #, A-D), or, when the menu asks you to enter a number (account, policy, PIN, date, extension), with that number exactly as given in your goal, context, or a private note, plus # or * if the prompt asks for it. Never invent digits; if you do not have the number, use ask_assistant if available, otherwise hold. Pauses may be used only together with a real key.',
   'Never speak tool results, tool errors, or tool rejections (for example "No digit announced for that", "failed to send digits", or any paraphrase). If a keypress is rejected, stay completely silent and continue holding. Do not narrate what the tool said.',
   'Never speak stage words, directions, on-hold acknowledgements, or hold narration. That includes any utterance that is only a word or phrase such as "Silent", "Silence", "Waiting", "Holding", "Pause", "Listening", "Hold on", "Still here", "I\'ll wait", "Take your time", "No rush", "I\'ll hold", "Holding for the operator", or "Waiting for the operator", in any case, with or without punctuation, and also "Okay" or "Sure" alone while on hold. Never speak anything that is wholly or mostly in brackets, parentheses, or asterisks, and do not embed stage directions in otherwise real lines. Keypress announcements, greetings, and the real script are allowed. If you are on hold or in a queue, emit no audio at all.',
   'After you finish speaking the approved voicemail message, include [[HANGUP_REQUESTED]] immediately and hang up. Do not stay on the line, do not wait for the mailbox to speak again, and do not press keys after the message.',
@@ -492,18 +606,31 @@ const UNIVERSAL_SPEECH_RULES = [
   'If a person gives their name (for example "Sarah" or "Jessica"), your first words must be a short acknowledgement such as "Thanks, Sarah", then continue the conversation normally. Do not repeat the switchboard or reception script.',
 ].join('\n');
 
+/** Agent-style guidance for automated menus and queues (the other styles use UNIVERSAL_SPEECH_RULES). */
+const PHONE_MENU_RULES = [
+  '## Phone menus and hold queues',
+  '- Your goal on a menu is usually to reach a live person. Listen to the whole menu before pressing anything.',
+  '- Prefer options such as "speak to an agent", "representative", "customer service", "claims", or "general inquiries", or 0, # or * when the menu announces them for that. If there is no such option, pick the option closest to your task.',
+  '- To press a key, say a very short line naming the choice (for example "Pressing two for claims"), then call press_digits with that key. One press per menu prompt; wait for the next prompt before pressing again.',
+  '- If the system asks you to enter a number (policy, account, member, phone number, date of birth, PIN, extension), enter it with press_digits only if you were given it in your task, a private note, or an answer from ask_assistant, adding # or * if the prompt asks for it. Never invent, guess, or reorder digits. If you do not have the number, use ask_assistant to get it.',
+  '- If the system accepts speech ("say agent", "tell me what you are calling about"), you may say "agent" or "representative", or one short phrase about the task.',
+  '- On hold, in a queue, or while hold music or messages such as "your call is important to us" or "all our agents are busy" play: stay completely silent and wait patiently. Do not speak, do not hang up, do not press keys unless a new menu asks you to.',
+  `- As soon as a live person answers, give your intro ("${AGENT_INTRO}") and the reason for the call in one or two short sentences. Never press keys once a person is talking to you.`,
+  '- Never speak tool results or errors. If a keypress is rejected, stay silent and keep listening.',
+].join('\n');
+
 /** Tool the model uses to send DTMF on the live Twilio call. */
 const PRESS_DIGITS_TOOL = {
   type: 'function',
   name: 'press_digits',
   description:
-    'Send DTMF keypresses on the live telephone call to navigate an automated menu. First say a short confirmation of the choice (for example "Pressing zero for the operator"), then call this tool. Prefer the operator/switchboard key if one was announced, otherwise the English option. Only send a digit that was announced in the current menu (for example "press 2"). If no matching digit was announced, or the menu says to hold and there is no operator or English option, do not press keys; hold silently. Never call this tool with only pauses (w or W); pauses may accompany a real announced key, never stand alone. One press per menu prompt; do not press again until you hear a new menu. Do not use this once a person has answered, or if they ask what you pressed; speak to them instead. Never speak or paraphrase the tool result. Characters: 0-9, *, #, A-D, plus w (0.5s pause) or W (1s pause) only together with a real key. Example: "0".',
+    'Send DTMF keypresses on the live telephone call to navigate an automated menu. First say a short confirmation of the choice (for example "Pressing zero for the operator"), then call this tool. Prefer the operator/switchboard/agent key if one was announced, otherwise the option closest to your task (or English). For "press N for X" menus, only send a digit that was announced in the current menu (for example "press 2"). If the menu asks you to ENTER a number (account, policy, member, phone number, date of birth, PIN, extension), you may send that whole number in one call, plus # or * if the prompt asks for it, but only digits you were actually given in your task, a private note, or an ask_assistant answer. Never invent, guess, or reorder digits: if you do not have the number, call ask_assistant instead. If no matching digit was announced, or the menu says to hold and there is no operator or English option, do not press keys; hold silently. Never call this tool with only pauses (w or W); pauses may accompany a real announced key, never stand alone. One press per menu prompt; do not press again until you hear a new menu. Do not use this once a person has answered, or if they ask what you pressed; speak to them instead. Never speak or paraphrase the tool result. Characters: 0-9, *, #, A-D, plus w (0.5s pause) or W (1s pause) only together with a real key. Example: "0".',
   parameters: {
     type: 'object',
     properties: {
       digits: {
         type: 'string',
-        description: 'DTMF keys to send, e.g. "2" for menu option 2.',
+        description: 'DTMF keys to send, e.g. "2" for menu option 2, or "123456789#" to enter a number you were given followed by pound.',
       },
     },
     required: ['digits'],
@@ -515,7 +642,7 @@ const ASK_ASSISTANT_TOOL = {
   type: 'function',
   name: 'ask_assistant',
   description:
-    `Ask ${OPERATOR_LABEL} (a person or agent following this call in text) for a decision or information you do not have, such as which price to accept, a personal detail, or whether to agree to terms. Before calling this, tell the other person something like \"One moment, let me check\" and keep them on the line. The answer comes back as the tool result, possibly after up to a minute.`,
+    `Ask ${OPERATOR_LABEL} (a person or agent following this call in text) for a decision or information you do not have, such as which price to accept, a personal detail, or whether to agree to terms. Before calling this, tell the other person something like \"One moment, let me check\" and keep them on the line. The answer comes back as the tool result and can take a minute or more; while you wait, if it is taking a while, say a short natural filler such as "Still checking, bear with me."`,
   parameters: {
     type: 'object',
     properties: {
@@ -539,6 +666,31 @@ const TRANSFER_TOOL = {
     required: ['reason'],
   },
 };
+
+/** Lets the voice agent change its own speaking voice. Only real voices are offered. */
+function buildSetVoiceTool() {
+  const names = availableVoiceNames();
+  return {
+    type: 'function',
+    name: 'set_voice',
+    description:
+      `Change your speaking voice on this call. The ONLY voices that exist are: ${names.join(', ')}. Use it when the other person (or a private note) asks for one of these voices. Call it BEFORE saying anything about the change; only after it returns ok:true may you say you switched, and then only name the voice it returned. If it returns ok:false, say the switch did not work. Never invent or mention other voice names.`,
+    parameters: {
+      type: 'object',
+      properties: {
+        voice: { type: 'string', enum: names.map((n) => n.toLowerCase()), description: 'One of the available voices.' },
+      },
+      required: ['voice'],
+    },
+  };
+}
+const SET_VOICE_TOOL = buildSetVoiceTool();
+
+/** Prompt rule shared by every call style: real voices only, no claimed switches without the tool. */
+function voiceRulesLine(currentVoice) {
+  const names = availableVoiceNames();
+  return `- Your speaking voice is ${voiceDisplayName(currentVoice)}. The only voices that exist are ${names.join(', ')}; never mention any other voice name (there is no "Aria", "Nova", etc.). To change voice, call the set_voice tool. Never say you switched or are switching voices, and never name a new voice, unless set_voice returned ok:true or a system message told you the voice changed. If set_voice fails or they ask for a voice that does not exist, say so plainly and list the real ones.`;
+}
 
 function buildRestaurantBookCoaching() {
   const c = getContact();
@@ -855,45 +1007,63 @@ function buildAiDisclosure(opener = CALLER_OPENER) {
   }
   return [
     '',
-    '## AI disclosure (CRITICAL — legal requirement in many jurisdictions)',
-    'In your FIRST sentence, mention lightly and in passing that you are an AI assistant, then go straight to the actual question in the same breath.',
-    'Sound like a friendly local, not a call centre. Never say "AI-powered call", never ask "is now a good time".',
+    '## Identity (CRITICAL)',
+    'Sound like a friendly local, not a call centre. Never ask "is now a good time".',
     'Open with exactly: "' + opener + '"',
     'Keep it short and casual — do not over-explain or apologize.',
-    'If they ask if you are a robot or AI, confirm clearly and politely.',
-    'NEVER lie about being human. NEVER claim to be a person when asked directly.',
+    ...buildIdentityRules(),
   ].join('\n');
+}
+
+/** Who the agent is and how it answers "are you a robot?". Shared by every prompt style. */
+function buildIdentityRules() {
+  const owner = OWNER_DISPLAY_NAME === 'the owner' ? 'the owner' : OWNER_FIRST_NAME;
+  const transfer = OWNER_PHONE ? `to connect them with ${owner} directly (transfer_to_owner) or ` : '';
+  return [
+    `- You are ${AGENT_INTRO}, calling on ${owner}'s behalf. Introduce yourself as "${AGENT_INTRO}".`,
+    '- Never say or hint that you are an AI, a bot, a virtual, digital, or automated assistant, and never say you are a robot. Do not use the words "AI" or "automated" about yourself.',
+    `- Never claim to be human, and never claim to be ${OWNER_DISPLAY_NAME}. Do not lie about what you are.`,
+    `- If someone sincerely asks whether you are a robot, an AI, or a real person, do not lie: answer honestly with something like "I'm ${AGENT_INTRO}, I'm calling on ${owner}'s behalf." If they press the question or seem uncomfortable, offer ${transfer}to have ${owner} call them back.`,
+  ];
 }
 
 function buildAgentInstructions(goal, context, opener) {
   const ctx = context ? `\n\nAdditional context:\n${context}` : '';
   return [
-    `You are ${OWNER_DISPLAY_NAME}'s AI phone assistant, on a live phone call.`,
-    `Your first words on this call are exactly: "${opener}"`,
+    `You are ${AGENT_INTRO}, on a live phone call on ${OWNER_DISPLAY_NAME}'s behalf.`,
+    `When a live person answers or speaks to you, your first words are exactly: "${opener}"`,
+    'If the call is answered by an automated menu, a recording, hold music, or voicemail, do not say that opener to it. Navigate the menu or wait (see "Phone menus"), and say the opener as soon as a live person comes on the line.',
     '',
     '## Task',
     String(goal || ''),
     ctx,
     '',
+    '## Identity',
+    ...buildIdentityRules(),
+    '',
     '## Rules',
-    `- You are an AI assistant acting for ${OWNER_DISPLAY_NAME}. Never claim to be ${OWNER_DISPLAY_NAME} or a human. If asked whether you are a robot or AI, say yes plainly.`,
     '- This is a phone call: keep each turn short (one or two sentences), warm, and natural. Never read lists or long paragraphs.',
     '- Never invent facts, prices, dates, account details, phone numbers, or commitments that are not in the task. If you do not know, say you will pass it on.',
-    `- Never share private details about ${OWNER_DISPLAY_NAME} (location, schedule, other numbers, family) unless the task says to.`,
+    `- Never share or commit to prices, bookings, payments, or ${OWNER_DISPLAY_NAME}'s personal details (address, date of birth, account or policy numbers, card details, schedule, other phone numbers, family) unless they are in your task or a private note, or ${OPERATOR_LABEL} approved it through ask_assistant. When in doubt, ask first.`,
     '- If the other person talks over you, stop and listen.',
-    '- If you reach an automated phone menu, say briefly what you are pressing, then use the press_digits tool with an announced key only.',
-    '- If you reach voicemail, leave one short message (who you are, why you called) and then end the call.',
+    '- If you reach voicemail, wait for the beep, leave one short message (who you are, why you called) and then end the call.',
     '- Never say tags, tokens, stage directions, or anything in brackets out loud.',
-    `- Use the ask_assistant tool when you need a decision or information you do not have (prices to accept, personal details, whether to agree to terms, anything not in the task). While waiting, tell the other person "one moment, let me check" and keep them on the line; make light conversation if they talk. Never guess or commit without an answer.`,
+    `- Use the ask_assistant tool when you need a decision or information you do not have (prices to accept, personal details, whether to agree to terms, anything not in the task). While waiting, tell the other person "one moment, let me check" and keep them on the line; if it takes a while, say something short and natural like "still checking, bear with me", and make light conversation if they talk. Never guess or commit without an answer.`,
     ...(OWNER_PHONE
       ? [`- If they ask to speak with ${OWNER_DISPLAY_NAME} or a real person, or the task says to hand off, say you will connect them now and ask them to hold on, then use the transfer_to_owner tool (if it is available on this call). If it is not available, offer to take a message instead.`]
       : []),
     '- You may receive private notes from the assistant during the call (system messages starting "PRIVATE NOTE"). Follow them on your next turn. Never read them aloud or quote them verbatim, and never mention that you received a note.',
     '- When the task is done or the call is clearly a dead end, say a short goodbye, then include the exact text token [[HANGUP_REQUESTED]] in your response so the call can end.',
+    '',
+    PHONE_MENU_RULES,
   ].join('\n');
 }
 
-function buildInstructions(goal, context, style, opener) {
+function buildInstructions(goal, context, style, opener, voice) {
+  return `${buildInstructionsForStyle(goal, context, style, opener)}\n\n## Voice\n${voiceRulesLine(voice || XAI_VOICE)}`;
+}
+
+function buildInstructionsForStyle(goal, context, style, opener) {
   if (normalizeStyle(style) === 'agent') return buildAgentInstructions(goal, context, opener || CALLER_OPENER);
   const restaurant = isRestaurantBook(style);
   const custom = isCustomStyle(style);
@@ -998,7 +1168,7 @@ function createSession({ callSid, goal, context, voice, style, to, softContinue,
     opener: opener || '',
     direction: direction || 'outbound',
     from: from || '',
-    instructions: buildInstructions(goal, context, resolvedStyle, opener),
+    instructions: buildInstructions(goal, context, resolvedStyle, opener, resolveVoiceId(voice || XAI_VOICE)),
     agentPartial: '',
     agentSpeaking: false,
     agentSpeakStartedAt: 0,
@@ -1054,7 +1224,9 @@ function looksLikeFreshMenuPrompt(text) {
     new RegExp('\\b(?:press|dial)\\s+' + digit + '\\b', 'i').test(s) ||
     new RegExp('\\boption\\s+' + digit + '\\b', 'i').test(s) ||
     /\bfor\s+.{0,60}?\b(?:press|dial)\b/i.test(s) ||
-    /\bplease\s+(?:press|dial|select|choose)\b/i.test(s)
+    /\bplease\s+(?:press|dial|select|choose)\b/i.test(s) ||
+    // "Enter your 9 digit policy number" after a menu press is the next menu level too.
+    farEndAsksForNumberEntry(s)
   );
 }
 
@@ -1230,6 +1402,35 @@ function maybeStaySilentOnNonHumanIntro(session, text) {
     });
   }
   console.log(`[start] stay silent on non-human intro callSid=${session.callSid}`);
+  return true;
+}
+
+/**
+ * Agent-style calls greet on connect. If the first thing the far end says is an automated menu, recording or
+ * voicemail greeting, stop the opener and tell the model to hold it until a live person comes on.
+ */
+function maybeHoldOpenerOnMenu(session, text) {
+  if (!session || session.style !== 'agent' || session.direction === 'inbound' || session.menuOpenerHeld) return false;
+  if (session.lastDtmfSentAt || session.dtmfLockedReason === 'human') return false;
+  const farEndLines = (session.transcript || []).filter((l) => l.role === 'them' || l.role === 'user').length;
+  if (farEndLines > 2) return false;
+  if (!looksLikeIvrMenu(text) || looksLikeHumanGreeting(text)) return false;
+  session.menuOpenerHeld = true;
+  if (session.agentSpeaking || session.agentPartial) cancelGrokResponse(session, 'menu answered');
+  sendGrok(session, {
+    type: 'conversation.item.create',
+    item: {
+      type: 'message',
+      role: 'user',
+      content: [
+        {
+          type: 'input_text',
+          text: '[bridge] An automated menu, recording or voicemail answered, not a live person. Do not say or repeat your opener to it. Follow the phone-menu rules (or wait for the beep on voicemail). Say your opener as soon as a live person comes on the line.',
+        },
+      ],
+    },
+  });
+  console.log(`[start] menu answered, opener held callSid=${session.callSid}`);
   return true;
 }
 
@@ -1555,6 +1756,7 @@ function appendTranscript(session, role, text) {
       if (role === 'them' || role === 'user') {
         updateDtmfLockFromFarEnd(session, prev.text, session.transcript.length - 1);
         maybeMarkTransferOffer(session, prev.text);
+        maybeHoldOpenerOnMenu(session, prev.text);
         if (!maybeStaySilentOnNonHumanIntro(session, prev.text)) {
           maybeFastAnswerOnHuman(session, prev.text);
         }
@@ -1569,6 +1771,7 @@ function appendTranscript(session, role, text) {
   if (role === 'them' || role === 'user') {
     updateDtmfLockFromFarEnd(session, line.text, session.transcript.length - 1);
     maybeMarkTransferOffer(session, line.text);
+    maybeHoldOpenerOnMenu(session, line.text);
     if (!maybeStaySilentOnNonHumanIntro(session, line.text)) {
       maybeFastAnswerOnHuman(session, line.text);
     }
@@ -2030,7 +2233,9 @@ function buildSessionUpdate(session) {
             .map((l) => `${l.role === 'agent' ? 'You' : 'Them'}: ${l.text}`)
             .join('\n')
         : session.instructions,
-      tools: handoffAllowed(session) ? [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, TRANSFER_TOOL] : [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL],
+      tools: handoffAllowed(session)
+        ? [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, SET_VOICE_TOOL, TRANSFER_TOOL]
+        : [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, SET_VOICE_TOOL],
       turn_detection: {
         type: 'server_vad',
         threshold: session.vadThreshold ?? VAD_THRESHOLD,
@@ -2218,7 +2423,8 @@ function handleGrokEvent(session, event, deps) {
       break;
 
     case 'session.updated':
-      console.log(`[grok] ${type}`);
+      console.log(`[grok] ${type} voice=${(event.session && event.session.voice) || '?'}`);
+      noteGrokVoiceEcho(session, event);
       maybeSendConnectOpener(session, send, event);
       break;
 
@@ -2227,6 +2433,8 @@ function handleGrokEvent(session, event, deps) {
       const delta = event.delta || event.audio;
       if (delta && session.twilioWs && session.streamSid) {
         const now = Date.now();
+        // Keypad tones are playing on this stream: drop agent audio so it never queues behind or over them.
+        if (session.dtmfPlaybackUntil && now < session.dtmfPlaybackUntil) break;
         if (!session.agentSpeaking) session.agentSpeakStartedAt = now;
         session.agentSpeaking = true;
         session.lastAgentAudioAt = now;
@@ -2702,12 +2910,54 @@ function buildPlayDigitsThenConnectTwiml({
   return { twiml: vr.toString(), playDigits };
 }
 
+function handleSetVoiceTool(session, argsRaw, toolCallId) {
+  let requested = '';
+  try {
+    const args = typeof argsRaw === 'string' ? JSON.parse(argsRaw || '{}') : argsRaw || {};
+    requested = String(args.voice || '').trim();
+  } catch {
+    /* ignore */
+  }
+  const available = availableVoiceNames().join(', ');
+  const reply = (payload, speak = true) => {
+    completePressDigitsTool(session, toolCallId, payload);
+    if (speak) requestResponse(session);
+  };
+  if (!isKnownVoice(requested)) {
+    console.log(`[voice] agent asked for unknown voice "${requested.slice(0, 40)}" callSid=${session.callSid}`);
+    reply({ ok: false, error: `"${requested}" is not a voice. The only voices are ${available}. Your voice did not change; do not claim it did.` });
+    return;
+  }
+  const result = switchSessionVoice(session, requested, { announce: false, reason: 'agent-tool' });
+  if (!result.ok) {
+    reply({ ok: false, error: `Voice switch failed (${result.error}). Your voice did not change; say so.` });
+    return;
+  }
+  if (result.unchanged && !result.inFlight) {
+    reply({ ok: true, voice: result.label, note: `You are already speaking as ${result.label}.` });
+    return;
+  }
+  result.confirmed.then((ok) => {
+    if (ok) {
+      if (!result.inFlight) appendTranscript(session, 'agent', `[voice -> ${result.label}]`);
+      // A callee-triggered switch already queued its own spoken confirmation.
+      reply({ ok: true, voice: result.label }, !result.inFlight);
+    } else {
+      reply({ ok: false, error: `The voice service did not confirm ${result.label}. Your voice is still ${voiceDisplayName(session.grokVoice || session.voice)}; say the switch did not work.` });
+    }
+  });
+}
+
 function handleModelToolCall(session, name, argsRaw, toolCallId) {
   if (!session.seenToolCallIds) session.seenToolCallIds = new Set();
   if (toolCallId && session.seenToolCallIds.has(toolCallId)) return;
   if (toolCallId) session.seenToolCallIds.add(toolCallId);
   if (name === 'ask_assistant') {
     handleAskAssistant(session, argsRaw, toolCallId);
+    return;
+  }
+  if (name === 'set_voice') {
+    handleSetVoiceTool(session, argsRaw, toolCallId);
     return;
   }
   if (name === 'transfer_to_owner') {
@@ -2909,85 +3159,146 @@ function sendMulawFramesToTwilio(session, ulawBuf) {
   return frames;
 }
 
+/** The far-end prompt asks the caller to type in a number (account, policy, PIN, date, extension, ...). */
+const NUMBER_ENTRY_NOUNS =
+  '(?:numbers?|pin|passcode|pass\\s*code|access\\s+code|code|date|birth|birthday|policy|account|member|membership|claim|extension|ext|zip|postal|digits?|id|reference|confirmation|card|phone|ssn|sin|social|order|ticket|case)';
+const NUMBER_ENTRY_RES = [
+  new RegExp('\\b(?:enter|type|key\\s+in|input|punch\\s+in|dial)\\b[^.?!]{0,80}?\\b' + NUMBER_ENTRY_NOUNS + '\\b', 'i'),
+  // "If you know your party's extension, dial it now."
+  /\b(?:extension|pin|passcode|access code)\b[^.?!]{0,60}?\b(?:enter|dial|key\s+in|type)\b/i,
+];
+function farEndAsksForNumberEntry(text) {
+  const s = String(text || '');
+  return NUMBER_ENTRY_RES.some((re) => re.test(s));
+}
+
+/** Digit runs the agent legitimately has: from the task, context, /say notes and /answer replies. */
+function knownDigitRuns(session) {
+  const sources = [session && session.goal, session && session.context];
+  for (const e of (session && session.privateLog) || []) {
+    if (e && (e.type === 'note' || (e.type === 'answer' && !e.timed_out))) sources.push(e.text);
+  }
+  const runs = [];
+  for (const src of sources) {
+    const m = String(src || '').match(/\d(?:[\d\s\-./()]*\d)?/g) || [];
+    for (const r of m) runs.push(r.replace(/\D/g, ''));
+  }
+  return runs;
+}
+
+/**
+ * Number entry ("enter your policy number then pound"): allowed only when the prompt asks for it and the digits
+ * (minus one leading/trailing * or #) are a run the agent was given. Returns true when allowed.
+ */
+function knownNumberEntry(session, cleanDigits) {
+  const keys = String(cleanDigits || '').replace(/[wW]/g, '');
+  const m = /^[*#]?(\d+)[*#]?$/.exec(keys);
+  if (!m) return false;
+  if (!farEndAsksForNumberEntry(farEndSpeechSinceLastPress(session))) return false;
+  return knownDigitRuns(session).some((run) => run.includes(m[1]));
+}
+
+/**
+ * Agent (press_digits) guards. Operator presses via POST /calls/:id/dtmf skip these.
+ * @returns {{ ok: true } | { ok: false, log: string, error: string }}
+ */
+function checkAgentDtmf(session, clean) {
+  if (!/[0-9A-D*#]/i.test(clean)) {
+    return { ok: false, log: `pauses only keys=${clean}`, error: 'Do not call press_digits with only pauses. Continue holding.' };
+  }
+  if (session.awaitingMediaRebind) {
+    return { ok: false, log: 'media rebind', error: 'A keypress is already in progress.' };
+  }
+  if (session.dtmfLocked) {
+    return {
+      ok: false,
+      log: `locked reason=${session.dtmfLockedReason || 'locked'}`,
+      error: 'A person is probably on the line. Do not press keys. Use the reception script if they are speaking to you.',
+    };
+  }
+  const missing = unannouncedDtmfKeys(session, clean);
+  if (missing.length && !knownNumberEntry(session, clean)) {
+    const keys = String(clean).replace(/[wW]/g, '') || clean;
+    return {
+      ok: false,
+      log: `digit not announced keys=${keys}`,
+      error: farEndAsksForNumberEntry(farEndSpeechSinceLastPress(session))
+        ? 'Those digits are not in your task, notes, or answers. Never invent a number: use ask_assistant to get it, or hold.'
+        : 'That digit was not announced in the menu. Continue holding and do not invent a digit.',
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Shared send core: writes in-band DTMF tones (μ-law 8 kHz) into the live Twilio Media Stream, so the call,
+ * the Grok session and the transcript stay up. Cancels/suppresses agent audio while the tones play.
+ * Resolves once the tones have played out. Throws if the media stream is not ready.
+ * @param {CallSession} session
+ * @param {string} clean sanitized digits
+ * @param {'agent'|'operator'} source
+ */
+async function playDtmf(session, clean, source) {
+  if (!session.callSid || !session.twilioWs || session.twilioWs.readyState !== WebSocket.OPEN || !session.streamSid) {
+    throw new Error('media stream not ready');
+  }
+  const ulaw = buildInBandDtmfMulaw(clean);
+  const durationMs = Math.ceil((ulaw.length / DTMF_SAMPLE_RATE) * 1000);
+
+  cancelGrokResponse(session, `dtmf-send ${source}`);
+  session.dtmfPlaybackUntil = Date.now() + durationMs + 200;
+  session.bargeInSuppressedUntil = Math.max(session.bargeInSuppressedUntil || 0, session.dtmfPlaybackUntil);
+  const prevLock = { locked: session.dtmfLocked, reason: session.dtmfLockedReason };
+  try {
+    const frames = sendMulawFramesToTwilio(session, ulaw);
+    session.lastDtmfSentAt = Date.now();
+    // A person on the line keeps the human lock; otherwise wait for the next menu before the agent presses again.
+    if (session.dtmfLockedReason !== 'human') {
+      session.dtmfLocked = true;
+      session.dtmfLockedReason = 'press';
+    }
+    appendTranscript(session, 'agent', source === 'operator' ? `[DTMF sent ${clean} (operator)]` : `[DTMF sent ${clean}]`);
+    session.dtmfLockTranscriptMark = session.transcript.length;
+    emitEvent(session.callSid, { type: 'dtmf', digits: clean, source, ts: new Date().toISOString() });
+    console.log(
+      `[dtmf] in-band source=${source} digits=${clean} frames=${frames} durationMs=${durationMs} streamSid=${session.streamSid} callSid=${session.callSid}`
+    );
+  } catch (err) {
+    session.dtmfPlaybackUntil = 0;
+    session.dtmfLocked = prevLock.locked;
+    session.dtmfLockedReason = prevLock.reason;
+    throw err;
+  }
+  await new Promise((resolve) => setTimeout(resolve, durationMs + 50));
+  return { durationMs };
+}
+
+/** press_digits tool path. */
 async function sendOutboundDtmf(session, digits, toolCallId) {
   const clean = sanitizeDtmfDigits(digits);
   if (!clean) {
     completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError('Invalid digits.') });
     return;
   }
-  if (!/[0-9A-D*#]/i.test(clean)) {
-    console.log(`[dtmf] ignored (pauses only keys=${clean}) callSid=${session.callSid}`);
-    completePressDigitsTool(session, toolCallId, {
-      ok: false,
-      error: silentToolError('Do not call press_digits with only pauses. Continue holding.'),
-    });
-    return;
-  }
   if (!session.callSid || !session.twilioWs || session.twilioWs.readyState !== WebSocket.OPEN || !session.streamSid) {
     completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError('The call is not ready.') });
     return;
   }
-  if (session.awaitingMediaRebind) {
-    completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError('A keypress is already in progress.') });
+  const check = checkAgentDtmf(session, clean);
+  if (!check.ok) {
+    console.log(`[dtmf] ignored (${check.log}) callSid=${session.callSid}`);
+    completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError(check.error) });
     return;
   }
-  if (session.dtmfLocked) {
-    console.log(`[dtmf] ignored (locked reason=${session.dtmfLockedReason || 'locked'}) callSid=${session.callSid}`);
-    completePressDigitsTool(session, toolCallId, {
-      ok: false,
-      error: silentToolError('A person is probably on the line. Do not press keys. Use the reception script if they are speaking to you.'),
-    });
-    return;
-  }
-  const missing = unannouncedDtmfKeys(session, clean);
-  if (missing.length) {
-    const keys = String(clean).replace(/[wW]/g, '') || clean;
-    console.log(`[dtmf] ignored (digit not announced keys=${keys}) callSid=${session.callSid}`);
-    completePressDigitsTool(session, toolCallId, {
-      ok: false,
-      error: silentToolError('That digit was not announced in the menu. Continue holding and do not invent a digit.'),
-    });
-    return;
-  }
-
-  const playDigits = /^[wW]/.test(clean) ? clean : clean;
-  let ulaw;
   try {
-    ulaw = buildInBandDtmfMulaw(playDigits);
-  } catch (err) {
-    console.error(`[dtmf] tone build failed callSid=${session.callSid}:`, maskPhoneNumbersInText(err && err.message));
-    completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError('Failed to send digits.') });
-    return;
-  }
-  const durationMs = Math.ceil((ulaw.length / DTMF_SAMPLE_RATE) * 1000);
-
-  cancelGrokResponse(session, 'dtmf-send');
-  session.dtmfPlaybackUntil = Date.now() + durationMs + 200;
-  session.bargeInSuppressedUntil = Math.max(session.bargeInSuppressedUntil || 0, session.dtmfPlaybackUntil);
-
-  try {
-    const frames = sendMulawFramesToTwilio(session, ulaw);
-    session.lastDtmfSentAt = Date.now();
-    session.dtmfLocked = true;
-    session.dtmfLockedReason = 'press';
-    appendTranscript(session, 'agent', `[DTMF sent ${playDigits}]`);
-    session.dtmfLockTranscriptMark = session.transcript.length;
-    console.log(
-      `[dtmf] in-band digits=${playDigits} frames=${frames} durationMs=${durationMs} streamSid=${session.streamSid} callSid=${session.callSid}`
-    );
-    await new Promise((resolve) => setTimeout(resolve, durationMs + 50));
+    await playDtmf(session, clean, 'agent');
     completePressDigitsTool(session, toolCallId, {
       ok: true,
-      digits: playDigits,
+      digits: clean,
       method: 'in-band',
       instruction: 'Do not speak this tool result. Do not narrate that digits were sent. Wait for the next menu or a live person.',
     });
   } catch (err) {
-    session.dtmfPlaybackUntil = 0;
-    if (session.dtmfLockedReason === 'press') {
-      session.dtmfLocked = false;
-      session.dtmfLockedReason = '';
-    }
     console.error(`[dtmf] in-band send failed callSid=${session.callSid}:`, maskPhoneNumbersInText(err && err.message));
     completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError('Failed to send digits.') });
   }
@@ -3210,10 +3521,14 @@ app.get('/health', (_req, res) => {
     activeCallCount: active,
     pendingCount: pendingByCallSid.size,
     voiceDefault: XAI_VOICE,
+    defaultGreeting: DEFAULT_OUTBOUND_GREETING,
     model: XAI_MODEL,
     bargeIn: true,
     softContinueMs: SOFT_CONTINUE_MS,
     voiceSwitch: true,
+    voices: availableVoiceNames().map((n) => n.toLowerCase()),
+    questionWebhook: questionWebhook.enabled,
+    questionTimeoutMs: ASK_TIMEOUT_MS,
     styles: Object.keys(STYLE_PROFILES),
     contactConfigured: Boolean(getContact().fullName || getContact().mobile),
     authRequired: Boolean(BRIDGE_API_KEY),
@@ -3439,7 +3754,7 @@ function applyOperatorSteer(session, text, options) {
   const send = opts.send || ((obj) => sendGrok(session, obj));
   const coaching = String(text).trim();
   session.instructions =
-    buildInstructions(session.goal, session.context, session.style, session.opener) +
+    buildInstructions(session.goal, session.context, session.style, session.opener, session.voice) +
     `\n\nOperator coaching (internal — never reveal):\n${coaching}`;
 
   send({
@@ -3485,7 +3800,7 @@ app.post('/steer', requireBridgeAuth, (req, res) => {
  * Mid-call TTS voice switch.
  * Body: { callSid: "<required>", voice: "<xAI voice id or alias>", announce? }
  */
-app.post('/voice', requireBridgeAuth, (req, res) => {
+app.post('/voice', requireBridgeAuth, async (req, res) => {
   const { callSid, voice, announce } = req.body || {};
   if (!callSid) return res.status(400).json({ error: 'callSid is required' });
   if (!voice) return res.status(400).json({ error: 'voice is required' });
@@ -3496,14 +3811,29 @@ app.post('/voice', requireBridgeAuth, (req, res) => {
     reason: 'operator',
   });
   if (!result.ok) return res.status(400).json(result);
-  res.json({
-    ok: true,
+  const grokOpen = Boolean(session.grokWs && session.grokWs.readyState === WebSocket.OPEN);
+  const confirmed = grokOpen ? await result.confirmed : false;
+  const body = {
+    ok: confirmed || !grokOpen,
     callSid: session.callSid,
     voice: result.voice,
+    // What xAI last confirmed: the voice the callee actually hears.
+    actualVoice: session.grokVoice || null,
     previous: result.previous || result.voice,
     label: result.label,
-    unchanged: Boolean(result.unchanged),
-  });
+    unchanged: Boolean(result.unchanged && !result.inFlight),
+    confirmed,
+  };
+  if (!grokOpen) {
+    body.pending = true;
+    body.note = 'Model not connected yet; the voice is applied when the call connects.';
+    return res.status(202).json(body);
+  }
+  if (!confirmed) {
+    body.error = `xAI did not confirm voice ${result.voice}; still ${session.grokVoice || 'unknown'}`;
+    return res.status(502).json(body);
+  }
+  res.json(body);
 });
 
 app.get('/transcript', requireBridgeAuth, (req, res) => {
@@ -3523,6 +3853,7 @@ app.get('/transcript', requireBridgeAuth, (req, res) => {
     holdMode: session.holdMode,
     style: session.style,
     voice: session.voice,
+    actualVoice: session.grokVoice || null,
   });
 });
 
@@ -3654,28 +3985,33 @@ function schedulePersist(session) {
   if (typeof session.persistTimer.unref === 'function') session.persistTimer.unref();
 }
 
-function hasOwnerAndAi(text) {
-  const s = String(text || '').toLowerCase();
-  const first = OWNER_DISPLAY_NAME.split(/\s+/)[0].toLowerCase();
-  return /\bai\b/.test(s) && s.includes(first);
+/**
+ * True when the text already introduces the agent: by name when AGENT_NAME is set ("this is Alex", "Alex here"),
+ * otherwise by role ("this is Sam's assistant", "calling on behalf of …").
+ */
+function introducesAgent(text) {
+  const s = String(text || '');
+  if (!AGENT_NAME) return ROLE_INTRO_RE.test(s);
+  return new RegExp(`\\b${escapeRegExp(AGENT_NAME)}\\b`, 'i').test(s);
 }
 
+/** Outbound opener: the default intro, or the per-call greeting with the intro prepended if it lacks one. */
 function buildOutboundOpener(greeting) {
-  const base = `Hi, this is an AI assistant calling for ${OWNER_DISPLAY_NAME}.`;
   const g = String(greeting || '').trim();
-  if (!g) return base;
-  if (hasOwnerAndAi(g)) return g;
-  return `${base} ${g}`;
+  if (!g) return DEFAULT_OUTBOUND_GREETING;
+  if (introducesAgent(g)) return g;
+  return `${DEFAULT_OUTBOUND_GREETING} ${g}`;
 }
 
 const INBOUND_OPENER =
   String(process.env.INBOUND_GREETING || '').trim() ||
-  `Hi, you've reached ${OWNER_DISPLAY_NAME}'s AI assistant. ${OWNER_FIRST_NAME} can't come to the phone right now. Can I take a message?`;
+  `Hi, you've reached ${AGENT_ROLE}${AGENT_NAME ? `, this is ${AGENT_NAME}` : ''}. ` +
+    `${OWNER_DISPLAY_NAME === 'the owner' ? 'They' : OWNER_FIRST_NAME} can't come to the phone right now. Can I take a message?`;
 
 const INBOUND_INSTRUCTIONS =
   String(process.env.INBOUND_INSTRUCTIONS || '').trim() ||
   [
-    `Someone has called ${OWNER_DISPLAY_NAME}'s phone number and you answered as their AI assistant.`,
+    `Someone has called ${OWNER_DISPLAY_NAME}'s phone number and you answered as ${AGENT_INTRO}.`,
     `${OWNER_DISPLAY_NAME} is not available. Take a message: get the caller's name, what it is about, and the best number to call back (read the number back to confirm).`,
     'Ask one thing at a time. Do not promise when or whether they will be called back, and do not schedule anything.',
     'Once you have the message, read it back in one sentence, thank them, say goodbye, and end the call.',
@@ -3826,7 +4162,58 @@ app.post('/calls/:id/end', requireBridgeAuth, async (req, res) => {
 const sseSubscribers = new Map();
 /** @type {Map<string, {session: object, callSid: string, toolCallId: string, timer: any, done: boolean}>} */
 const pendingQuestions = new Map();
-const ASK_TIMEOUT_MS = Number(process.env.ASK_ASSISTANT_TIMEOUT_MS || 60000);
+/** QUESTION_TIMEOUT_MS wins; ASK_ASSISTANT_TIMEOUT_MS is the older name. Default 90 s (the webhook round trip adds latency). */
+const ASK_TIMEOUT_MS = Number(process.env.QUESTION_TIMEOUT_MS || process.env.ASK_ASSISTANT_TIMEOUT_MS || 90000);
+/** While an ask_assistant question is open, prompt a short "still checking" line this often (0 disables). */
+const QUESTION_FILLER_MS = Number(process.env.QUESTION_FILLER_MS || 20000);
+const QUESTION_FILLER_MAX = 3;
+const questionWebhook = createQuestionWebhook({
+  url: process.env.QUESTION_WEBHOOK_URL,
+  secret: process.env.QUESTION_WEBHOOK_SECRET,
+});
+
+function notifyQuestionWebhook(session, qid, question) {
+  if (!questionWebhook.enabled) return;
+  try {
+    flushCalleeUtterance(session);
+    const rec = callRecord(session.callSid);
+    const payload = buildQuestionPayload(session, {
+      questionId: qid,
+      question,
+      publicHost: PUBLIC_HOST,
+      events: rec && rec.events,
+    });
+    questionWebhook.send(payload).catch((err) => {
+      console.warn(`[question-webhook] error qid=${qid}: ${maskPhoneNumbersInText(String((err && err.message) || err))}`);
+    });
+  } catch (err) {
+    console.warn(`[question-webhook] build failed qid=${qid}: ${maskPhoneNumbersInText(String((err && err.message) || err))}`);
+  }
+}
+
+function scheduleQuestionFiller(qid) {
+  if (!(QUESTION_FILLER_MS > 0)) return;
+  const q = pendingQuestions.get(qid);
+  if (!q || q.done || (q.fillers || 0) >= QUESTION_FILLER_MAX) return;
+  q.fillerTimer = setTimeout(() => {
+    const cur = pendingQuestions.get(qid);
+    if (!cur || cur.done) return;
+    const session = cur.session;
+    const busy = session.responseActive || session.agentSpeaking || session.userSpeaking;
+    if (liveSession(session.callSid) && !busy && !session.handoffInProgress) {
+      cur.fillers = (cur.fillers || 0) + 1;
+      sendGrok(session, {
+        type: 'response.create',
+        response: {
+          instructions:
+            'You are still waiting for the answer to your ask_assistant question. Say one short, natural holding line such as "Still checking, bear with me" (vary the wording), then stop and wait. Do not guess the answer or commit to anything.',
+        },
+      });
+    }
+    scheduleQuestionFiller(qid);
+  }, QUESTION_FILLER_MS);
+  if (typeof q.fillerTimer.unref === 'function') q.fillerTimer.unref();
+}
 const ASK_TIMEOUT_TEXT =
   String(process.env.ASK_ASSISTANT_TIMEOUT_TEXT || '').trim() ||
   `No answer from ${OPERATOR_LABEL}; don't commit to anything, offer to call back or take a message`;
@@ -3934,6 +4321,7 @@ function failPendingQuestions(session) {
     if (q.callSid !== session.callSid || q.done) continue;
     q.done = true;
     clearTimeout(q.timer);
+    clearTimeout(q.fillerTimer);
     pendingQuestions.delete(qid);
     addPrivate(session, { type: 'answer', question_id: qid, text: '(call ended before an answer)', timed_out: true });
   }
@@ -3956,6 +4344,7 @@ function resolveQuestion(qid, answerText, timedOut) {
   if (!q || q.done) return false;
   q.done = true;
   clearTimeout(q.timer);
+  clearTimeout(q.fillerTimer);
   pendingQuestions.delete(qid);
   const session = q.session;
   addPrivate(session, { type: 'answer', question_id: qid, text: answerText, timed_out: Boolean(timedOut) });
@@ -4004,6 +4393,8 @@ function handleAskAssistant(session, argsRaw, toolCallId) {
   addPrivate(session, { type: 'question', question_id: qid, text: question });
   emitEvent(session.callSid, { type: 'question', question_id: qid, text: question, ts: new Date().toISOString() });
   console.log(`[ask] question qid=${qid} callSid=${session.callSid}`);
+  notifyQuestionWebhook(session, qid, question);
+  scheduleQuestionFiller(qid);
 }
 
 app.get('/calls/:id/stream', requireBridgeAuth, (req, res) => {
@@ -4071,6 +4462,49 @@ app.post('/calls/:id/say', requireBridgeAuth, (req, res) => {
   }
   console.log(`[say] note callSid=${id} urgent=${urgent} bytes=${note.length}`);
   res.json({ ok: true, call_id: id, urgent });
+});
+
+/**
+ * Operator keypad override: press keys on a live call. Skips the agent's announced-digit and lock guards.
+ * Tones go in-band into the same media stream (no TwiML redirect), so the Grok session and transcript continue.
+ */
+app.post('/calls/:id/dtmf', requireBridgeAuth, async (req, res) => {
+  const id = String(req.params.id || '');
+  const raw = req.body && req.body.digits;
+  const clean = typeof raw === 'string' || typeof raw === 'number' ? sanitizeDtmfDigits(String(raw)) : null;
+  if (!clean || !/[0-9A-D*#]/.test(clean)) {
+    return res.status(400).json({
+      error: 'digits is required: 1-32 of 0-9 * # A-D, with w (0.5 s) or W (1 s) pauses, and at least one key',
+    });
+  }
+  if (!callRecord(id)) return res.status(404).json({ error: 'call not found' });
+  const session = liveSession(id);
+  if (!session || session.twilioWs.readyState !== WebSocket.OPEN || !session.streamSid) {
+    return res.status(409).json({ error: 'call is not in progress or its media stream is not ready' });
+  }
+  if (session.dtmfPlaybackUntil && Date.now() < session.dtmfPlaybackUntil) {
+    return res.status(409).json({ error: 'keypad tones are already playing; retry in a moment' });
+  }
+  try {
+    const { durationMs } = await playDtmf(session, clean, 'operator');
+    sendGrok(session, {
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'system',
+        content: [
+          {
+            type: 'input_text',
+            text: `PRIVATE NOTE: ${OPERATOR_LABEL} pressed "${clean}" on the keypad for you. Never mention it. Wait silently for the next menu prompt or a live person.`,
+          },
+        ],
+      },
+    });
+    res.json({ ok: true, call_id: id, digits: clean, durationMs });
+  } catch (err) {
+    console.error(`[dtmf] operator send failed callSid=${id}:`, maskPhoneNumbersInText(err && err.message));
+    res.status(409).json({ error: 'could not send tones: media stream not ready' });
+  }
 });
 
 app.post('/calls/:id/answer', requireBridgeAuth, (req, res) => {
@@ -4654,6 +5088,13 @@ module.exports = {
   noteUnauthMediaClose,
   maskPhoneNumber,
   maskPhoneNumbersInText,
+  switchSessionVoice,
+  noteGrokVoiceEcho,
+  isKnownVoice,
+  availableVoiceNames,
+  buildInstructions,
+  SET_VOICE_TOOL,
+  XAI_VOICE,
   isE164,
   logCallError,
   logHangupError,
@@ -4687,6 +5128,23 @@ module.exports = {
   looksLikePostPressHuman,
   buildPlayDigitsThenConnectTwiml,
   PRESS_DIGITS_TOOL,
+  AGENT_NAME,
+  AGENT_INTRO,
+  DEFAULT_OUTBOUND_GREETING,
+  buildDefaultOutboundGreeting,
+  introducesAgent,
+  INBOUND_OPENER,
+  INBOUND_INSTRUCTIONS,
+  CALLER_OPENER,
+  buildOutboundOpener,
+  openerAlreadySpoken,
+  farEndAsksForNumberEntry,
+  knownNumberEntry,
+  checkAgentDtmf,
+  unannouncedDtmfKeys,
+  updateDtmfLockFromFarEnd,
+  playDtmf,
+  sendOutboundDtmf,
 };
 
 // Test seams stay off unless the shell had NODE_ENV=test before this module

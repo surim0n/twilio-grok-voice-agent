@@ -12,6 +12,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 | `GET /calls/{call_id}/stream` | | Server-Sent Events (below) |
 | `POST /calls/{call_id}/say` | `{note}` | `{ok, urgent}`; 409 if the call is not live |
 | `POST /calls/{call_id}/answer` | `{question_id, answer}` | `{ok}`; 404 unknown question, 409 already answered or timed out |
+| `POST /calls/{call_id}/dtmf` | `{digits}`: 1-32 of `0-9 * # A-D`, `w` = 0.5 s pause, `W` = 1 s pause | `{ok, call_id, digits, durationMs}` once the tones have played. 400 bad digits, 404 unknown call, 409 not live / media not ready / tones already playing |
 | `POST /calls/{call_id}/transfer` | `{reason?}` | `{ok, status:"connecting"}`; hands the call to `OWNER_PHONE`. 409 if not live or handoff is off |
 | `GET /health` | | Public status, no secrets |
 | `POST /twilio/voice` | Twilio webhook | TwiML; set as the number's Voice URL (inbound calls) |
@@ -22,8 +23,15 @@ Upstream routes still work: `/steer`, `/voice`, `/transcript`, `/hangup` (see [C
 
 ## Opener
 
-Outbound calls open with `Hi, this is an AI assistant calling for <OWNER_NAME>.` followed by `greeting`. If `greeting`
-already names the owner and says "AI", it is used as is. Inbound calls open with `INBOUND_GREETING`.
+The voice agent is `<first name>`'s assistant, optionally named by `AGENT_NAME` (default empty = no name). Outbound calls
+open with `OUTBOUND_GREETING` followed by `greeting`. The default greeting is `Hi there, this is <AGENT_NAME>, <first name>'s
+assistant.` when `AGENT_NAME` is set, otherwise `Hi there, I'm calling on behalf of <OWNER_NAME>.` If `greeting` already
+introduces the agent (by name, or "…'s assistant" / "calling on behalf of" when there is no name) it is used as is. The opener is spoken to the first live person; if a menu,
+recording or voicemail answers, the agent holds it until a person comes on. Inbound calls open with `INBOUND_GREETING`
+(default `Hi, you've reached <first name>'s assistant, this is <AGENT_NAME>. …`, or without the name part if unset).
+
+The agent never says it is an AI, bot or automated assistant, never claims to be human or the owner, and if sincerely asked
+deflects honestly ("I'm Robin, Alex's assistant, I'm calling on Alex's behalf", or "I'm Alex's assistant, …" with no name), offering a handoff or callback if pressed.
 
 ## Call record
 
@@ -42,7 +50,7 @@ already names the owner and says "AI", it is used as is. Inbound calls open with
   "instructions": "…",
   "greeting": "…",
   "transcript": [
-    {"type": "utterance", "speaker": "agent", "text": "Hi, this is an AI assistant calling for Alex Smith. …", "at": "…"},
+    {"type": "utterance", "speaker": "agent", "text": "Hi there, this is Robin, Alex's assistant. …", "at": "…"},
     {"type": "utterance", "speaker": "callee", "text": "Sure, go ahead.", "at": "…"},
     {"type": "note", "text": "Mention 7:30 works too", "urgent": false, "private": true, "at": "…"},
     {"type": "question", "question_id": "q_96c972521a25", "text": "They offer $180, accept?", "private": true, "at": "…"},
@@ -65,6 +73,7 @@ closes after `ended`. Each event has an `event:` name equal to its `type`, and J
 {"type":"utterance","speaker":"agent","text":"…","ts":"…"}
 {"type":"utterance","speaker":"callee","text":"…","ts":"…"}
 {"type":"question","question_id":"q_…","text":"…","ts":"…"}
+{"type":"dtmf","digits":"2","source":"agent"|"operator","ts":"…"}
 {"type":"status","status":"ended","ts":"…"}
 ```
 
@@ -81,8 +90,41 @@ response.
 
 The voice agent has a function tool `ask_assistant(question)`. Its prompt tells it to use it for decisions or facts it doesn't
 have (prices to accept, personal details, whether to agree to terms), after telling the callee "one moment, let me check".
-The bridge emits a `question` event and waits `ASK_ASSISTANT_TIMEOUT_MS` (default 60 s) for `/answer`. On timeout the tool
-returns `ASK_ASSISTANT_TIMEOUT_TEXT` ("No answer from …; don't commit to anything, offer to call back or take a message").
+The bridge emits a `question` event and waits `QUESTION_TIMEOUT_MS` (default 90 s) for `/answer`. Every `QUESTION_FILLER_MS`
+(20 s) it prompts the agent for a short "still checking, bear with me". On timeout the tool returns `ASK_ASSISTANT_TIMEOUT_TEXT`
+("No answer from …; don't commit to anything, offer to call back or take a message").
+
+**Webhook (optional).** With `QUESTION_WEBHOOK_URL` and `QUESTION_WEBHOOK_SECRET` set, each question is also POSTed
+(fire-and-forget, 5 s timeout, one retry) with `Authorization: Bearer <secret>`:
+
+```json
+{"type":"question","call_id":"CA…","question_id":"q_…","question":"…","direction":"outbound","to":"+1…","from":"+1…",
+ "recent":[{"speaker":"callee","text":"…"},{"speaker":"agent","text":"…"}],
+ "answer_url":"https://<PUBLIC_HOST>/calls/CA…/answer","ts":"2026-12-09T20:42:22.087Z"}
+```
+
+`recent` is the last 8 spoken lines. Answer by POSTing `{question_id, answer}` to `answer_url` with the bridge token.
+
+## Keypad (DTMF)
+
+Keys are sent **in-band**: the bridge synthesises the DTMF tones as 8 kHz μ-law and writes them into the same Twilio Media
+Stream the agent talks on. The call is not redirected, so the Grok session, the stream and the transcript continue. While the
+tones play, agent audio is cancelled and suppressed so it can't overlap them. Each press appears in the transcript as an
+`agent` line `[DTMF sent 2]` (or `[DTMF sent 2 (operator)]`) and as a `dtmf` stream event.
+
+- **The voice agent** has a `press_digits(digits)` tool. For "press N for X" menus it may only press a key the menu announced
+  since its last press. When the menu asks it to *enter* a number (account, policy, PIN, date, extension…) it may send the
+  whole number, with a leading/trailing `#` or `*`, but only digits that appear in its `instructions`, a `/say` note or an
+  `/answer`; otherwise it must use `ask_assistant`. After a press it waits for the next menu prompt; once a person is on the
+  line it stops pressing.
+- **You** can override with `POST /calls/{id}/dtmf {"digits":"1"}`. This skips the agent's guards (announced-key rule,
+  post-press and human locks), tells the agent privately what was pressed, and returns after the tones have played.
+
+## Voices
+
+Built-in voices are `ara`, `eve`, `rex`, `sal` (plus `VOICE_ALIASES`); the default is `XAI_VOICE`, else `rex`. Switch with `voice` on
+`POST /call`, `POST /voice {callSid, voice}` mid-call, or by asking the agent (it has a `set_voice` tool limited to the real
+voices and is told never to claim a switch the tool didn't confirm).
 
 ## Handoff to a human
 

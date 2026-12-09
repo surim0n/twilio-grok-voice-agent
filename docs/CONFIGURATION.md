@@ -12,7 +12,7 @@ Paths below are relative to the repo root.
 
 - Node.js **18+**, or Docker / Docker Compose
 - A **Twilio** account + a voice-capable From number in the country you will call from
-- An **xAI** API key with Grok Voice / realtime access ([Voice overview](https://docs.x.ai/developers/model-capabilities/audio/voice)). Built-in voices such as `ara` work as-is. Cloning your own voice is optional: see [Custom Voices](https://docs.x.ai/developers/model-capabilities/audio/custom-voices) and the "Clone your voice" section in the root guide. Creation is currently US-only (except Illinois); a US VPN may be needed to create the voice, after which the `voice_id` works from anywhere. Set it as `XAI_VOICE` or pass `voice` on `/call`.
+- An **xAI** API key with Grok Voice / realtime access ([Voice overview](https://docs.x.ai/developers/model-capabilities/audio/voice)). Built-in voices such as `rex` work as-is. Cloning your own voice is optional: see [Custom Voices](https://docs.x.ai/developers/model-capabilities/audio/custom-voices) and the "Clone your voice" section in the root guide. Creation is currently US-only (except Illinois); a US VPN may be needed to create the voice, after which the `voice_id` works from anywhere. Set it as `XAI_VOICE` or pass `voice` on `/call`.
 - A **public WSS host** Twilio can reach for Media Streams
   - Recommended: a named [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/) with a stable hostname, then set `PUBLIC_HOST`
   - Local testing: `scripts/tunnel.sh` starts a Quick Tunnel (`trycloudflare.com`). The hostname changes each run, so you must update `PUBLIC_HOST` and restart the bridge. Quick Tunnels are for development, not production.
@@ -107,7 +107,11 @@ Returns transcript lines plus hangup/hold flags.
 
 ### POST /voice
 
-Body: `{ "callSid": "...", "voice": "ara" }` — mid-call TTS voice switch.
+Body: `{ "callSid": "...", "voice": "rex" }` — mid-call TTS voice switch. Built-in voices: `ara`, `eve`, `rex`, `sal` (plus any `VOICE_ALIASES`).
+The bridge only reports a switch once xAI echoes the new voice in `session.updated` (xAI silently keeps the old voice for an
+unknown id). Response: `{ok, voice, actualVoice, previous, label, unchanged, confirmed}`; `200` confirmed, `202` if the model is
+not connected yet (applied on connect), `502` if xAI did not confirm within 3 s (the bridge rolls back to `actualVoice`).
+`unchanged:true` only when xAI already confirmed that voice. The voice agent has a matching `set_voice` tool restricted to the real voices.
 
 ### GET /health
 
@@ -192,7 +196,7 @@ The bridge accepts either header:
 ### Recording and Disclosure
 
 - **Recording** is off unless `ENABLE_RECORDING` is exactly `1`. Other values, including `true`, do not enable it.
-- **AI disclosure** is on unless `SKIP_AI_DISCLOSURE` is exactly `1`. Review legal requirements before turning it off.
+- **Identity section** (the agent is the owner's assistant, named `AGENT_NAME` if set; never claims to be human; deflects honestly if asked whether it is a robot) is in every non-agent prompt unless `SKIP_AI_DISCLOSURE` is exactly `1`. The agent style always includes it. The agent does not volunteer that it is an AI; review local automated-calling and AI-disclosure rules before use.
 
 ### Public deployment
 
@@ -221,7 +225,7 @@ Media-stream HMAC uses `MEDIA_STREAM_SECRET` when that value is non-empty after 
 | `TWILIO_AUTH_TOKEN` | Twilio auth token. Non-empty enables `/twiml-connect` signature checks | unset |
 | `TWILIO_FROM_NUMBER` | E.164 Twilio voice number | unset |
 | `XAI_API_KEY` | xAI API key | unset |
-| `XAI_VOICE` | Default TTS voice id or alias | `ara` |
+| `XAI_VOICE` | Default TTS voice id or alias | `rex` |
 | `GROK_VOICE` | Fallback when `XAI_VOICE` is unset | unset |
 | `XAI_VOICE_MODEL` | Realtime model query parameter | `grok-voice-latest` |
 | `VOICE_ALIASES` | JSON object merged over built-in aliases (`ara`, `eve`, `rex`, `sal`) | unset |
@@ -231,7 +235,7 @@ Media-stream HMAC uses `MEDIA_STREAM_SECRET` when that value is non-empty after 
 | `PUBLIC_URL` | Optional full URL. Used only when `PUBLIC_HOST` is empty; the hostname is extracted | unset |
 | `OWNER_NAME` | Builds the default spoken opener when `CALLER_OPENER` is unset | unset |
 | `OWNER_ORG` | Organisation name used in the default spoken opener | unset |
-| `CALLER_OPENER` | Exact first-line spoken opener (overrides `OWNER_NAME` / `OWNER_ORG`) | generic AI-assistant line |
+| `CALLER_OPENER` | Exact first-line spoken opener for the non-agent styles (overrides `OWNER_NAME` / `OWNER_ORG`) | "Hi there, this is Robin, Alex's assistant …" line |
 | `AUTO_HANGUP` | Exactly `1` hangs up after a goodbye or `[[HANGUP_REQUESTED]]`. Any other value leaves the operator hangup gate on | off |
 | `BRIDGE_API_KEY` | Operator secret (Bearer or `X-Bridge-Key`). Required for media HMAC. When `MEDIA_STREAM_SECRET` is empty, this value is the HMAC key | unset; process exits unless the override below is exactly `1` |
 | `MEDIA_STREAM_SECRET` | Dedicated media HMAC key only when `BRIDGE_API_KEY` is also set. When non-empty after trim, signatures use this instead of `BRIDGE_API_KEY`. If `BRIDGE_API_KEY` is unset, signatures are not minted or verified | unset |
@@ -241,7 +245,7 @@ Media-stream HMAC uses `MEDIA_STREAM_SECRET` when that value is non-empty after 
 | `NEVER_CONNECTED_TIMEOUT_MS` | How long a never-connected (still ringing) session is kept before the sweep removes it. An integer of at least 60000; other values warn and use the default | `600000` |
 | `DISABLE_OPENER_ON_CONNECT` | Exactly `1` disables the greeting sent when the stream connects. Any other value, including unset, `0`, and `false`, leaves the greeting on. Per-call `openerOnConnect: true` still greets | off (greeting on) |
 | `ENABLE_RECORDING` | Exactly `1` passes `record: true` and dual-channel recording to Twilio | off |
-| `SKIP_AI_DISCLOSURE` | Exactly `1` omits the AI disclosure block from instructions | off (disclosure on) |
+| `SKIP_AI_DISCLOSURE` | Exactly `1` omits the Identity block from non-agent prompts | off (block on) |
 | `LOG_TRANSCRIPTS` | Exactly `1` writes transcript lines to stdout. The placed-call log masks the destination. `[call] error:`, `[hangup] Twilio update failed:`, `[twiml-connect] Error:`, `[http] unexpected error:`, `[http] 400 body parse error:`, and `[grok] error` log `err.message` after digit runs of 7 or more in that text are masked. The same mask covers `[grok] server error`, `[grok] JSON parse error`, `[twilio] JSON parse error`, and `[twilio] ws error`. An IPv4 address or calendar date is exempt per whitespace-delimited token. An IPv4 address with leading zeros is not exempt. Dotted quads that parse as IPv4 (for example 123.45.67.89) are kept unmasked as IPv4 | off |
 | `CONTACT_FULL_NAME` | Optional name for restaurant-book instructions | unset |
 | `CONTACT_MOBILE` | Optional callback number for restaurant-book instructions | unset |
@@ -287,7 +291,7 @@ Optional softContinue true on POST /call enables post-playback soft-continue.
 - **Media Stream WebSocket** checks an HMAC-SHA256 signature on the `start` event. The `<Stream>` URL is the bare path `wss://HOST/media-stream`. `callSid`, `timestamp`, and `signature` travel as `<Parameter>` values. The socket is unauthenticated until `start` binds. Captured TwiML parameters can race the real stream until the signature is consumed or it expires. A signature covers a CallSid and timestamp, is single-use in this process, and expires after `MEDIA_AUTH_WINDOW_MS`.
 - **X-Twilio-Signature validation**: Runs on `/twiml-connect` only when `TWILIO_AUTH_TOKEN` is non-empty. The checked URL uses `PUBLIC_HOST`; a different host than the one Twilio signed returns 403.
 - **Recording** is on only when `ENABLE_RECORDING` is exactly `1`.
-- **AI disclosure** stays on unless `SKIP_AI_DISCLOSURE` is exactly `1`.
+- The **Identity** block stays on unless `SKIP_AI_DISCLOSURE` is exactly `1`.
 - **Privacy defaults:** The placed-call log masks the destination. `[call] error:`, `[hangup] Twilio update failed:`, `[twiml-connect] Error:`, `[http] unexpected error:`, `[http] 400 body parse error:`, and `[grok] error` log `err.message` after digit runs of 7 or more in that text are masked. The same mask covers `[grok] server error`, `[grok] JSON parse error`, `[twilio] JSON parse error`, and `[twilio] ws error`. The HTTP 500 body from `POST /call` uses it too. Spaces, hyphens, parentheses, and periods inside the run count. A letter or digit on either side is left alone, so Call SIDs and short error codes stay intact. A whole IPv4 address and a whole calendar date are left alone. That exemption is checked per whitespace-delimited token. An IPv4 address with leading zeros is not exempt. Dotted quads that parse as IPv4 (for example 123.45.67.89) are kept unmasked as IPv4. There is no epoch-millisecond exemption, so a 13-digit run is masked, including a run that starts with + and the country code. Transcript lines are written to stdout only when `LOG_TRANSCRIPTS` is exactly `1`.
 - Keep Twilio tokens, xAI keys, BRIDGE_API_KEY, and real phone numbers out of git.
 - Twilio needs a public WSS URL for Media Streams.
@@ -310,12 +314,18 @@ MIT — see LICENSE.
 | --- | --- | --- |
 | `TWILIO_NUMBER` | | Alias for `TWILIO_FROM_NUMBER` (E.164). |
 | `BRIDGE_TOKEN` | | Alias for `BRIDGE_API_KEY`: the Bearer token for every API route. |
-| `OWNER_NAME` | `the owner` | Person the agent works for. The opener says it is an AI assistant calling for this name. |
+| `OWNER_NAME` | `the owner` | Person the agent works for. The agent introduces itself as "`<AGENT_NAME>`, `<first name>`'s assistant", or just "`<first name>`'s assistant" when `AGENT_NAME` is empty. |
+| `AGENT_NAME` | (empty = no name) | Optional spoken name for the voice agent, e.g. `Robin`. It never calls itself an AI or bot, never claims to be human or the owner, and deflects honestly ("I'm Robin, Alex's assistant, calling on Alex's behalf") if sincerely asked. |
+| `OUTBOUND_GREETING` | `Hi there, this is <AGENT_NAME>, <first name>'s assistant.` with a name; `Hi there, I'm calling on behalf of <OWNER_NAME>.` without | Full override of the default outbound first line (used verbatim). A per-call `greeting` is used instead if it already introduces the agent, otherwise it is appended after this intro. |
 | `OPERATOR_LABEL` | `<first name>'s assistant` | How the agent refers to whoever answers `ask_assistant` and sends `/say` notes. |
 | `DATA_DIR` | `/data` | Call records are written to `DATA_DIR/calls/<CallSid>.json`. Mount it as a volume. |
 | `INBOUND_GREETING` | message-taker line | First words on inbound calls. |
 | `INBOUND_INSTRUCTIONS` | take a message | Task prompt for inbound calls. |
-| `ASK_ASSISTANT_TIMEOUT_MS` | `60000` | How long an `ask_assistant` question waits for `POST /calls/{id}/answer`. |
+| `QUESTION_TIMEOUT_MS` | `90000` | How long an `ask_assistant` question waits for `POST /calls/{id}/answer`. Falls back to `ASK_ASSISTANT_TIMEOUT_MS` (older name). |
+| `ASK_ASSISTANT_TIMEOUT_MS` | | Older name for `QUESTION_TIMEOUT_MS`. |
+| `QUESTION_FILLER_MS` | `20000` | While a question is open, prompt a short "still checking, bear with me" line this often (max 3). `0` disables. |
+| `QUESTION_WEBHOOK_URL` | | Optional. Every `question` event is also POSTed here (fire-and-forget, 5 s timeout, one retry) so your agent can answer without holding the SSE stream open. Body: `{type:"question", call_id, question_id, question, direction, to, from, recent:[last 8 {speaker,text}], answer_url, ts}`. |
+| `QUESTION_WEBHOOK_SECRET` | | Sent as `Authorization: Bearer <secret>` on webhook POSTs. Required with the URL: if empty, the webhook stays off and one warning is logged. Never logged. `/health` shows `questionWebhook: true/false`. |
 | `ASK_ASSISTANT_TIMEOUT_TEXT` | "No answer from …; don't commit…" | Tool result when the question times out. |
 | `OWNER_PHONE` | | E.164 number for handoffs. Enables the agent's `transfer_to_owner` tool and `POST /calls/{id}/transfer`. Empty = no handoffs. |
 | `HANDOFF_RING_SECONDS` | `25` | How long `OWNER_PHONE` rings before the AI comes back and offers to take a message. |

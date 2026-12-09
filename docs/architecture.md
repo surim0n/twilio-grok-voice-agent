@@ -98,7 +98,7 @@ There is **no** auto-style-by-destination-number.
 
 ## Voice resolution
 
-1. Request body `voice`, else `XAI_VOICE` / `GROK_VOICE`, else `ara`.
+1. Request body `voice`, else `XAI_VOICE` / `GROK_VOICE`, else `rex`.
 2. Optional `VOICE_ALIASES` JSON maps aliases to voice ids.
 3. Mid-call switch via `/voice` or callee phrasing matched against alias names.
 

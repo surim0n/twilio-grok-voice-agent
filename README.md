@@ -15,6 +15,8 @@ your agent ── HTTPS + Bearer ──▶ Cloudflare Tunnel ──▶ bridge �
 - **Live:** an SSE stream of every finalized line (`agent` / `callee`) about 0.5–1 s after it is spoken.
 - **Steer:** `POST /calls/{id}/say` injects a private note the voice agent follows on its next turn (never read aloud).
 - **Ask:** the voice agent has an `ask_assistant` tool; your agent answers with `POST /calls/{id}/answer` while the caller holds.
+- **Handoff:** the voice agent (or your agent via `POST /calls/{id}/transfer`) can connect the call to your own phone, with a
+  spoken whisper telling you who it is; if you don't pick up, the AI comes back and takes a message.
 - **Record:** full transcript after the call, with notes, questions and answers marked private.
 - **Honest:** every call opens by saying it is an AI assistant calling for you.
 
@@ -96,6 +98,8 @@ The essentials:
 | `VAD_SILENCE_MS` | no | `500` for snappy replies |
 | `AUTO_HANGUP` | no | `1` to hang up after the agent says goodbye |
 | `DATA_DIR` | no | `/data` (mount a volume here) |
+| `OWNER_PHONE` | no | `+14165550123`, enables handoffs to your phone |
+| `INBOUND_CALLS` | no | `0` to reject inbound calls (not billed) |
 
 Every other knob (voice activity, barge-in, inbound prompts, timeouts, recording, the security model) is in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md).

@@ -317,6 +317,9 @@ MIT — see LICENSE.
 | `INBOUND_INSTRUCTIONS` | take a message | Task prompt for inbound calls. |
 | `ASK_ASSISTANT_TIMEOUT_MS` | `60000` | How long an `ask_assistant` question waits for `POST /calls/{id}/answer`. |
 | `ASK_ASSISTANT_TIMEOUT_TEXT` | "No answer from …; don't commit…" | Tool result when the question times out. |
+| `OWNER_PHONE` | | E.164 number for handoffs. Enables the agent's `transfer_to_owner` tool and `POST /calls/{id}/transfer`. Empty = no handoffs. |
+| `HANDOFF_RING_SECONDS` | `25` | How long `OWNER_PHONE` rings before the AI comes back and offers to take a message. |
+| `INBOUND_CALLS` | `1` | `0` rejects inbound calls with a busy signal (Twilio does not bill rejected calls). |
 | `CALLEE_SETTLE_MS` | `350` | A callee line is emitted on the stream once it has been stable this long (or as soon as the agent starts replying). |
 
 Recommended for person-to-person calls: `VAD_SILENCE_MS=500` and `AUTO_HANGUP=1` (see the table above for both).

@@ -29,6 +29,11 @@ const OWNER_FIRST_NAME = OWNER_DISPLAY_NAME.split(/\s+/)[0];
 const OPERATOR_LABEL = String(process.env.OPERATOR_LABEL || '').trim() ||
   (OWNER_DISPLAY_NAME === 'the owner' ? "the owner's assistant" : `${OWNER_FIRST_NAME}'s assistant`);
 const DATA_DIR = String(process.env.DATA_DIR || '/data').trim();
+/** E.164 number the agent hands calls off to (transfer_to_owner tool and POST /calls/{id}/transfer). Empty = no handoff. */
+const OWNER_PHONE = String(process.env.OWNER_PHONE || '').trim();
+/** Exactly 0 rejects inbound calls (Twilio does not bill rejected calls). */
+const INBOUND_CALLS_ENABLED = String(process.env.INBOUND_CALLS || '1').trim() !== '0';
+const HANDOFF_RING_SECONDS = Number(process.env.HANDOFF_RING_SECONDS || 25);
 const CALLS_DIR = require('path').join(DATA_DIR, 'calls');
 function hostnameFromPublicEnv() {
   const raw = String(process.env.PUBLIC_HOST || process.env.PUBLIC_URL || '').trim();
@@ -520,6 +525,21 @@ const ASK_ASSISTANT_TOOL = {
   },
 };
 
+/** Lets the voice agent hand the live call to the owner's phone. Registered only when OWNER_PHONE is set. */
+const TRANSFER_TOOL = {
+  type: 'function',
+  name: 'transfer_to_owner',
+  description:
+    `Connect this call to ${OWNER_DISPLAY_NAME} personally. Use it when the other person asks to speak to ${OWNER_DISPLAY_NAME} or a real person, when your task says to hand off, or when ${OPERATOR_LABEL} tells you to. First tell them you are connecting them now and to hold on, then call this tool with a one-line reason. You leave the call once it connects.`,
+  parameters: {
+    type: 'object',
+    properties: {
+      reason: { type: 'string', description: `One short line for ${OWNER_DISPLAY_NAME}: who this is and what they need.` },
+    },
+    required: ['reason'],
+  },
+};
+
 function buildRestaurantBookCoaching() {
   const c = getContact();
   const nameLine = c.fullName
@@ -753,7 +773,7 @@ function cleanupOrphanSessions(now = Date.now()) {
     const isTooOld = age > SESSION_MAX_AGE_MS;
     const stillRinging = isOrphan && !session.everConnected && age <= NEVER_CONNECTED_TIMEOUT_MS;
 
-    if (stillRinging) {
+    if (stillRinging || (session.handoffInProgress && age <= SESSION_MAX_AGE_MS)) {
       continue;
     }
 
@@ -865,6 +885,9 @@ function buildAgentInstructions(goal, context, opener) {
     '- If you reach voicemail, leave one short message (who you are, why you called) and then end the call.',
     '- Never say tags, tokens, stage directions, or anything in brackets out loud.',
     `- Use the ask_assistant tool when you need a decision or information you do not have (prices to accept, personal details, whether to agree to terms, anything not in the task). While waiting, tell the other person "one moment, let me check" and keep them on the line; make light conversation if they talk. Never guess or commit without an answer.`,
+    ...(OWNER_PHONE
+      ? [`- If they ask to speak with ${OWNER_DISPLAY_NAME} or a real person, or the task says to hand off, say you will connect them now and ask them to hold on, then use the transfer_to_owner tool (if it is available on this call). If it is not available, offer to take a message instead.`]
+      : []),
     '- You may receive private notes from the assistant during the call (system messages starting "PRIVATE NOTE"). Follow them on your next turn. Never read them aloud or quote them verbatim, and never mention that you received a note.',
     '- When the task is done or the call is clearly a dead end, say a short goodbye, then include the exact text token [[HANGUP_REQUESTED]] in your response so the call can end.',
   ].join('\n');
@@ -2007,7 +2030,7 @@ function buildSessionUpdate(session) {
             .map((l) => `${l.role === 'agent' ? 'You' : 'Them'}: ${l.text}`)
             .join('\n')
         : session.instructions,
-      tools: [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL],
+      tools: handoffAllowed(session) ? [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, TRANSFER_TOOL] : [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL],
       turn_detection: {
         type: 'server_vad',
         threshold: session.vadThreshold ?? VAD_THRESHOLD,
@@ -2143,10 +2166,13 @@ function openGrokSession(session) {
     if (event.type && !/delta/.test(event.type)) noteGrokTrace(session, '<', event.type);
     if (event.type === 'session.updated' && session.resumePending) {
       session.resumePending = false;
+      const resumeText = session.resumeText;
+      session.resumeText = '';
       sendGrok(session, {
         type: 'response.create',
         response: {
           instructions:
+            resumeText ||
             'The phone line cut out for a moment. Do not repeat your opener. Briefly say something like "Sorry, you cut out for a second" and continue the conversation from where it left off.',
         },
       });
@@ -2493,6 +2519,24 @@ function handleTwilioMessage(session, raw) {
 
     case 'stop':
       console.log(`[twilio] stop callSid=${session.callSid}`);
+      if (session.handoffInProgress) {
+        // The call was redirected to <Dial> the owner. Keep the session (and its record) so the AI can
+        // come back if the owner doesn't answer; drop the model socket so it isn't billed meanwhile.
+        session.twilioWs = null;
+        session.streamSid = '';
+        const g = session.grokWs;
+        session.grokWs = null;
+        session.responseActive = false;
+        session.agentSpeaking = false;
+        session.pendingPlaybackMark = null;
+        try {
+          if (g) g.close();
+        } catch {
+          /* ignore */
+        }
+        console.log(`[handoff] media detached, waiting for dial result callSid=${session.callSid}`);
+        break;
+      }
       if (session.awaitingMediaRebind) {
         if (session.twilioWs) session.twilioWs = null;
         session.streamSid = '';
@@ -2513,7 +2557,7 @@ function handleTwilioMessage(session, raw) {
 const AUTO_HANGUP = process.env.AUTO_HANGUP === '1';
 const GOODBYE_RE = /\b(good ?bye|bye( now)?|talk (to you )?soon|take care|have a (good|great|nice|lovely) (one|day|evening|night|weekend))\b/i;
 function autoHangupNow(session, why) {
-  if (!session || session.autoHungUp) return;
+  if (!session || session.autoHungUp || session.handoffInProgress) return;
   session.autoHungUp = true;
   clearTimeout(session.autoHangupTimer);
   console.log(`[hangup] auto hangup (${why}) callSid=${session.callSid}`);
@@ -2523,7 +2567,7 @@ function autoHangupNow(session, why) {
 }
 
 function maybeAutoHangup(session, agentText) {
-  if (!AUTO_HANGUP || !session || session.autoHangupPending) return;
+  if (!AUTO_HANGUP || !session || session.autoHangupPending || session.handoffInProgress) return;
   const goodbye = session.hangupRequested || GOODBYE_RE.test(agentText || '');
   if (!goodbye) return;
   session.autoHangupPending = true;
@@ -2664,6 +2708,19 @@ function handleModelToolCall(session, name, argsRaw, toolCallId) {
   if (toolCallId) session.seenToolCallIds.add(toolCallId);
   if (name === 'ask_assistant') {
     handleAskAssistant(session, argsRaw, toolCallId);
+    return;
+  }
+  if (name === 'transfer_to_owner') {
+    let reason = '';
+    try {
+      const args = typeof argsRaw === 'string' ? JSON.parse(argsRaw || '{}') : argsRaw || {};
+      reason = String(args.reason || '').trim();
+    } catch {
+      /* ignore */
+    }
+    const ok = startHandoff(session, reason, 'agent');
+    completePressDigitsTool(session, toolCallId, ok.ok ? { ok: true, status: 'connecting' } : { ok: false, error: `${ok.error} Offer to take a message instead.` });
+    if (!ok.ok) requestResponse(session);
     return;
   }
   if (name !== 'press_digits') {
@@ -3292,6 +3349,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       direction: 'outbound',
       from: TWILIO_FROM_NUMBER,
     });
+    if (body.allow_handoff === false) session.allowHandoff = false;
     pendingByCallSid.set(tempId, session);
     
     // Use TwiML URL endpoint so we can generate HMAC after CallSid is assigned
@@ -3642,6 +3700,10 @@ app.post('/twilio/voice', (req, res) => {
     if (!CALL_SID_RE.test(callSid)) {
       return res.status(400).type('text/xml').send('<Response><Hangup/></Response>');
     }
+    if (!INBOUND_CALLS_ENABLED) {
+      console.log(`[inbound] rejected (INBOUND_CALLS=0) callSid=${callSid}`);
+      return res.type('text/xml').send('<Response><Reject reason="busy"/></Response>');
+    }
     const from = String(req.body.From || '');
     const session = createSession({
       callSid,
@@ -3690,6 +3752,8 @@ app.post('/twilio/status', (req, res) => {
   const patch = { status };
   if (status === 'in-progress') patch.answered_at = patch.answered_at || new Date().toISOString();
   if (TERMINAL_STATUSES.has(status)) {
+    const live = sessionsByCallSid.get(callSid);
+    if (live) live.handoffInProgress = false;
     patch.ended_at = new Date().toISOString();
     if (req.body.CallDuration != null) patch.duration_seconds = Number(req.body.CallDuration);
   }
@@ -4023,6 +4087,127 @@ app.post('/calls/:id/answer', requireBridgeAuth, (req, res) => {
   }
   resolveQuestion(String(qid), String(answer).trim(), false);
   res.json({ ok: true, call_id: id, question_id: qid });
+});
+
+
+// ─── Handoff: bridge the live call to OWNER_PHONE ───
+function handoffAllowed(session) {
+  return Boolean(OWNER_PHONE) && !(session && session.allowHandoff === false);
+}
+
+function xmlEscape(text) {
+  return String(text || '').replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' })[c]);
+}
+
+function emitHandoff(session, status, extra) {
+  const ev = { type: 'handoff', status, ts: new Date().toISOString(), ...(extra || {}) };
+  emitEvent(session.callSid, ev);
+  addPrivate(session, { type: 'handoff', status, text: (extra && extra.reason) || '' });
+}
+
+/** Wait until the agent's last words have played (or 8 s), then swap the call's TwiML to <Dial> the owner. */
+function startHandoff(session, reason, source) {
+  if (!handoffAllowed(session)) return { ok: false, error: 'Handoff is not available on this call.' };
+  if (!twilioClient || !PUBLIC_HOST) return { ok: false, error: 'Handoff is not configured.' };
+  if (session.handoffInProgress) return { ok: false, error: 'A handoff is already in progress.' };
+  if (!liveSession(session.callSid)) return { ok: false, error: 'The call is not live.' };
+  session.handoffInProgress = true;
+  session.handoffReason = String(reason || '').slice(0, 300) || 'Handoff requested';
+  clearTimeout(session.autoHangupTimer);
+  session.autoHangupPending = false;
+  emitHandoff(session, 'dialing', { reason: session.handoffReason, source });
+  console.log(`[handoff] ${source} requested callSid=${session.callSid}`);
+  const startedAt = Date.now();
+  const tick = () => {
+    const speaking = session.responseActive || session.agentSpeaking || session.pendingPlaybackMark;
+    if (speaking && Date.now() - startedAt < 8000) return setTimeout(tick, 200);
+    const base = `https://${PUBLIC_HOST}`;
+    const sid = encodeURIComponent(session.callSid);
+    const twiml =
+      `<Response><Dial callerId="${xmlEscape(TWILIO_FROM_NUMBER)}" timeout="${HANDOFF_RING_SECONDS}" answerOnBridge="true" ` +
+      `action="${base}/twilio/handoff-result?callSid=${sid}" method="POST">` +
+      `<Number url="${base}/twilio/whisper?callSid=${sid}" method="POST">${xmlEscape(OWNER_PHONE)}</Number></Dial></Response>`;
+    twilioClient
+      .calls(session.callSid)
+      .update({ twiml })
+      .then(() => console.log(`[handoff] dialing owner callSid=${session.callSid}`))
+      .catch((err) => {
+        console.error(`[handoff] update failed callSid=${session.callSid}: ${maskPhoneNumbersInText(err && err.message)}`);
+        session.handoffInProgress = false;
+        emitHandoff(session, 'failed', { reason: 'Twilio could not start the transfer' });
+        sendGrok(session, {
+          type: 'conversation.item.create',
+          item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: 'The transfer failed. Apologise briefly and offer to take a message.' }] },
+        });
+        requestResponse(session);
+      });
+  };
+  tick();
+  return { ok: true };
+}
+
+/** Played to the owner before the call is bridged. */
+app.post('/twilio/whisper', (req, res) => {
+  if (!validateTwilioWebhook(req)) return res.status(403).type('text/xml').send('<Response><Hangup/></Response>');
+  const session = sessionsByCallSid.get(String(req.query.callSid || ''));
+  const reason = session ? session.handoffReason : 'a call from your AI assistant';
+  if (session) emitHandoff(session, 'owner_answered', {});
+  res.type('text/xml').send(`<Response><Say>Handoff from your AI assistant. ${xmlEscape(reason)}. Connecting you now.</Say></Response>`);
+});
+
+/** <Dial action>: the owner leg ended or never connected. */
+app.post('/twilio/handoff-result', (req, res) => {
+  if (!validateTwilioWebhook(req)) return res.status(403).type('text/xml').send('<Response><Hangup/></Response>');
+  const callSid = String(req.query.callSid || '');
+  const dialStatus = String(req.body.DialCallStatus || '');
+  const session = sessionsByCallSid.get(callSid);
+  console.log(`[handoff] result ${dialStatus} callSid=${callSid}`);
+  if (dialStatus === 'completed' || !session) {
+    if (session) {
+      session.handoffInProgress = false;
+      emitHandoff(session, 'completed', { duration_seconds: Number(req.body.DialCallDuration || 0) });
+    }
+    return res.type('text/xml').send('<Response><Hangup/></Response>');
+  }
+  // Owner did not pick up: bring the AI back to take a message.
+  session.handoffInProgress = false;
+  emitHandoff(session, 'no_answer', { dial_status: dialStatus });
+  try {
+    session.grokReconnects = (session.grokReconnects || 0) + 1;
+    session.resumePending = true;
+    session.resumeText = `${OWNER_FIRST_NAME} could not pick up. Do not repeat your opener. Tell them ${OWNER_FIRST_NAME} isn't available right now, and offer to take a message or have ${OWNER_FIRST_NAME} call them back.`;
+    const minted = mintMediaAuth(session, callSid);
+    res.type('text/xml').send(
+      buildConnectTwiml({ goal: 'resume', style: session.style, callSid, timestamp: minted.timestamp, signature: minted.signature })
+    );
+  } catch (err) {
+    logTwimlConnectError(err);
+    res.type('text/xml').send(`<Response><Say>Sorry, ${xmlEscape(OWNER_FIRST_NAME)} is not available right now. Goodbye.</Say><Hangup/></Response>`);
+  }
+});
+
+app.post('/calls/:id/transfer', requireBridgeAuth, (req, res) => {
+  const id = String(req.params.id || '');
+  if (!callRecord(id)) return res.status(404).json({ error: 'call not found' });
+  const session = sessionsByCallSid.get(id);
+  if (!session || !liveSession(id)) return res.status(409).json({ error: 'call is not in progress' });
+  if (!handoffAllowed(session)) return res.status(409).json({ error: 'handoff not available (set OWNER_PHONE; allow_handoff not false)' });
+  const reason = String((req.body && req.body.reason) || '').trim();
+  sendGrok(session, {
+    type: 'conversation.item.create',
+    item: {
+      type: 'message',
+      role: 'system',
+      content: [{ type: 'input_text', text: `You are handing this call to ${OWNER_DISPLAY_NAME} now. Say in one short sentence that you are connecting them and to hold on. Do not call any tool.` }],
+    },
+  });
+  if (session.responseActive) cancelGrokResponse(session, 'operator transfer');
+  setTimeout(() => sendGrok(session, { type: 'response.create' }), 80);
+  setTimeout(() => {
+    const r = startHandoff(session, reason || 'Handoff requested by your assistant', 'operator');
+    if (!r.ok) console.log(`[handoff] operator transfer refused: ${r.error}`);
+  }, 600);
+  res.json({ ok: true, call_id: id, status: 'connecting' });
 });
 
 const MEDIA_WS_MAX_PAYLOAD = 64 * 1024;
@@ -4408,12 +4593,12 @@ wss.on('connection', (ws, req) => {
     if (!session) return;
     console.log('[twilio] media-stream closed');
     if (session.twilioWs === ws) session.twilioWs = null;
-    if (!session.awaitingMediaRebind) {
+    if (!session.awaitingMediaRebind && !session.handoffInProgress) {
       const rec = callRecord(session.callSid);
       if (rec && !rec.ended_at) rec.ended_at = new Date().toISOString();
     }
     persistCall(session);
-    if (!session.awaitingMediaRebind) endLiveFeatures(session);
+    if (!session.awaitingMediaRebind && !session.handoffInProgress) endLiveFeatures(session);
     if (session.awaitingMediaRebind) {
       console.log(`[dtmf] holding grok session for rebind callSid=${session.callSid}`);
       return;

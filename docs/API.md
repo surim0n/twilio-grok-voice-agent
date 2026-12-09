@@ -5,16 +5,18 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 
 | Method and path | Body | Returns |
 | --- | --- | --- |
-| `POST /call` | `{to, instructions, greeting?, voice?}`; `to` in E.164 | `{call_id, status, to, from, ...}` |
+| `POST /call` | `{to, instructions, greeting?, voice?, allow_handoff?}`; `to` in E.164; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, ...}` |
 | `GET /calls/{call_id}` | | Call record (below) |
 | `GET /calls?limit=20` | | Recent calls, newest first, without transcripts |
 | `POST /calls/{call_id}/end` | | `{ok, call_id}`; hangs up |
 | `GET /calls/{call_id}/stream` | | Server-Sent Events (below) |
 | `POST /calls/{call_id}/say` | `{note}` | `{ok, urgent}`; 409 if the call is not live |
 | `POST /calls/{call_id}/answer` | `{question_id, answer}` | `{ok}`; 404 unknown question, 409 already answered or timed out |
+| `POST /calls/{call_id}/transfer` | `{reason?}` | `{ok, status:"connecting"}`; hands the call to `OWNER_PHONE`. 409 if not live or handoff is off |
 | `GET /health` | | Public status, no secrets |
 | `POST /twilio/voice` | Twilio webhook | TwiML; set as the number's Voice URL (inbound calls) |
 | `POST /twilio/status` | Twilio webhook | 204; status callback |
+| `POST /twilio/whisper`, `POST /twilio/handoff-result` | Twilio webhooks | Used during a handoff |
 
 Upstream routes still work: `/steer`, `/voice`, `/transcript`, `/hangup` (see [CONFIGURATION.md](CONFIGURATION.md)).
 
@@ -81,3 +83,32 @@ The voice agent has a function tool `ask_assistant(question)`. Its prompt tells 
 have (prices to accept, personal details, whether to agree to terms), after telling the callee "one moment, let me check".
 The bridge emits a `question` event and waits `ASK_ASSISTANT_TIMEOUT_MS` (default 60 s) for `/answer`. On timeout the tool
 returns `ASK_ASSISTANT_TIMEOUT_TEXT` ("No answer from …; don't commit to anything, offer to call back or take a message").
+
+## Handoff to a human
+
+Set `OWNER_PHONE`. Two ways to start one:
+
+1. **The voice agent decides.** It has a `transfer_to_owner(reason)` tool and is told to use it when the other person asks for
+   the owner or a real person, or when the task or a `/say` note says to hand off. It first says it is connecting them.
+2. **Your agent decides.** `POST /calls/{id}/transfer {"reason": "..."}` makes the voice agent say it is connecting them, then
+   transfers.
+
+The bridge waits for the agent's last words to finish playing, then redirects the live call to `<Dial>` `OWNER_PHONE`
+(caller ID = your Twilio number). The callee hears ringing. When the owner answers they hear a whisper: "Handoff from your AI
+assistant. <reason>. Connecting you now." Then the two are connected and the AI leaves the call.
+
+If the owner doesn't answer within `HANDOFF_RING_SECONDS`, the AI comes back on the line, says the owner isn't available, and
+offers to take a message. The conversation after the handoff isn't transcribed. The owner's leg is billed as a second
+outbound call.
+
+The stream reports it as `handoff` events, also kept in the transcript as private entries:
+
+```
+{"type":"handoff","status":"dialing","reason":"…","source":"agent"|"operator","ts":"…"}
+{"type":"handoff","status":"owner_answered","ts":"…"}
+{"type":"handoff","status":"completed","duration_seconds":95,"ts":"…"}
+{"type":"handoff","status":"no_answer","dial_status":"no-answer","ts":"…"}
+```
+
+A voicemail or call screener that picks up counts as answered. Save your Twilio number as a contact so your phone rings
+through.

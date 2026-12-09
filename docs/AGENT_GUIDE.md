@@ -9,6 +9,7 @@ agent's secret store, never in chat or logs.
 - `GET BASE/calls/{call_id}/stream` (SSE) to follow the call live.
 - `POST BASE/calls/{call_id}/say` with `{"note": "..."}` to steer privately. Prefix `URGENT:` only to interrupt.
 - `POST BASE/calls/{call_id}/answer` with `{"question_id": "...", "answer": "..."}` when a `question` event arrives. You have 60 seconds.
+- `POST BASE/calls/{call_id}/transfer` with `{"reason": "..."}` to hand the call to your user's phone (when they want to take over). Watch for `handoff` events on the stream.
 - `GET BASE/calls/{call_id}` for the final transcript. `POST BASE/calls/{call_id}/end` to hang up.
 
 All requests send `Authorization: Bearer <token>`.

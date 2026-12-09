@@ -30,6 +30,9 @@
   <Config Name="Voice" Target="XAI_VOICE" Default="ara" Mode="" Description="xAI voice id or alias" Type="Variable" Display="always" Required="false" Mask="false">ara</Config>
   <Config Name="Reply silence (ms)" Target="VAD_SILENCE_MS" Default="500" Mode="" Description="Silence before the agent replies. Lower is snappier." Type="Variable" Display="always" Required="false" Mask="false">500</Config>
   <Config Name="Auto hangup" Target="AUTO_HANGUP" Default="1" Mode="" Description="1 = hang up after the agent says goodbye" Type="Variable" Display="always" Required="false" Mask="false">1</Config>
+  <Config Name="Owner phone (handoff)" Target="OWNER_PHONE" Default="" Mode="" Description="Optional. Your own number in E.164. Lets the agent hand calls to you" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Inbound calls" Target="INBOUND_CALLS" Default="1" Mode="" Description="0 = reject inbound calls with a busy signal (not billed)" Type="Variable" Display="always" Required="false" Mask="false">1</Config>
+  <Config Name="Handoff ring seconds" Target="HANDOFF_RING_SECONDS" Default="25" Mode="" Description="How long your phone rings before the AI takes a message" Type="Variable" Display="advanced" Required="false" Mask="false">25</Config>
   <Config Name="Data dir" Target="DATA_DIR" Default="/data" Mode="" Description="Inside the container; leave as /data" Type="Variable" Display="advanced" Required="false" Mask="false">/data</Config>
   <Config Name="Inbound greeting" Target="INBOUND_GREETING" Default="" Mode="" Description="Optional. First words on inbound calls" Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Inbound instructions" Target="INBOUND_INSTRUCTIONS" Default="" Mode="" Description="Optional. Task for inbound calls (default: take a message)" Type="Variable" Display="advanced" Required="false" Mask="false"/>

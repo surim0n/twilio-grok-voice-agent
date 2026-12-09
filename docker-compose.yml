@@ -1,0 +1,25 @@
+services:
+  bridge:
+    image: ghcr.io/surim0n/twilio-grok-voice-agent:latest
+    # build: .            # or build locally
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PORT: "3000"
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  # Optional: a dashboard-managed Cloudflare Tunnel. In Zero Trust, add a public hostname
+  # (e.g. calls.example.com) pointing at http://bridge:3000, then:
+  #   CLOUDFLARE_TUNNEL_TOKEN=... docker compose --profile tunnel up -d
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - bridge
+    profiles:
+      - tunnel

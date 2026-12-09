@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>twilio-grok-voice-agent</Name>
+  <Repository>ghcr.io/surim0n/twilio-grok-voice-agent:latest</Repository>
+  <Registry>https://github.com/surim0n/twilio-grok-voice-agent/pkgs/container/twilio-grok-voice-agent</Registry>
+  <Network>br0</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/surim0n/twilio-grok-voice-agent/issues</Support>
+  <Project>https://github.com/surim0n/twilio-grok-voice-agent</Project>
+  <Overview>Give your AI agents a phone. Bridges a Twilio number to xAI Grok Voice realtime: place and answer calls, live transcript stream (SSE), private mid-call notes, and an ask_assistant tool your agent answers while the caller holds. Needs a public HTTPS hostname (e.g. a Cloudflare Tunnel public hostname pointing at http://[IP]:3000) and the Twilio number's Voice webhook set to https://PUBLIC_HOST/twilio/voice.</Overview>
+  <Category>Network:Voip Tools:</Category>
+  <WebUI>http://[IP]:[PORT:3000]/health</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/surim0n/twilio-grok-voice-agent/main/unraid/twilio-grok-voice-agent.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/surim0n/twilio-grok-voice-agent/main/unraid/icon.png</Icon>
+  <ExtraParams>--restart=unless-stopped</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <Requires>A Twilio account with a voice number (outbound needs Trust Hub KYC + geo-permissions), an xAI API key with credit, and a public HTTPS hostname such as a Cloudflare Tunnel.</Requires>
+  <Config Name="Port" Target="3000" Default="3000" Mode="tcp" Description="HTTP port (only needed when not using br0)" Type="Port" Display="always" Required="false" Mask="false">3000</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/twilio-grok-voice-agent" Mode="rw" Description="Call records and transcripts" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/twilio-grok-voice-agent</Config>
+  <Config Name="Twilio Account SID" Target="TWILIO_ACCOUNT_SID" Default="" Mode="" Description="Twilio Console home page (starts with AC)" Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Twilio Auth Token" Target="TWILIO_AUTH_TOKEN" Default="" Mode="" Description="Also validates Twilio webhook signatures" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Twilio Number" Target="TWILIO_NUMBER" Default="" Mode="" Description="Your Twilio voice number in E.164, e.g. +14165550100" Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="xAI API Key" Target="XAI_API_KEY" Default="" Mode="" Description="From console.x.ai (API credit required; a Grok subscription is not enough)" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Bridge Token" Target="BRIDGE_TOKEN" Default="" Mode="" Description="Bearer token for the API. Generate with: openssl rand -hex 32" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="Public Host" Target="PUBLIC_HOST" Default="" Mode="" Description="Public hostname without https://, e.g. calls.example.com" Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Owner Name" Target="OWNER_NAME" Default="" Mode="" Description="Who the agent calls for. Every call opens: 'Hi, this is an AI assistant calling for OWNER_NAME.'" Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Voice" Target="XAI_VOICE" Default="ara" Mode="" Description="xAI voice id or alias" Type="Variable" Display="always" Required="false" Mask="false">ara</Config>
+  <Config Name="Reply silence (ms)" Target="VAD_SILENCE_MS" Default="500" Mode="" Description="Silence before the agent replies. Lower is snappier." Type="Variable" Display="always" Required="false" Mask="false">500</Config>
+  <Config Name="Auto hangup" Target="AUTO_HANGUP" Default="1" Mode="" Description="1 = hang up after the agent says goodbye" Type="Variable" Display="always" Required="false" Mask="false">1</Config>
+  <Config Name="Data dir" Target="DATA_DIR" Default="/data" Mode="" Description="Inside the container; leave as /data" Type="Variable" Display="advanced" Required="false" Mask="false">/data</Config>
+  <Config Name="Inbound greeting" Target="INBOUND_GREETING" Default="" Mode="" Description="Optional. First words on inbound calls" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Inbound instructions" Target="INBOUND_INSTRUCTIONS" Default="" Mode="" Description="Optional. Task for inbound calls (default: take a message)" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Operator label" Target="OPERATOR_LABEL" Default="" Mode="" Description="Optional. How the agent names whoever answers its questions (default: FIRSTNAME's assistant)" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

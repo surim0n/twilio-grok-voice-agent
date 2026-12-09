@@ -1,0 +1,21 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: node --check src/server.js
+      - name: tests
+        run: |
+          for t in test/*.js; do
+            echo "== $t"
+            NODE_ENV=test BRIDGE_API_KEY=$(openssl rand -hex 32) DATA_DIR=$RUNNER_TEMP/data node "$t" || exit 1
+          done

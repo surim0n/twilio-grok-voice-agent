@@ -1,0 +1,40 @@
+{
+  "name": "twilio-grok-voice-agent",
+  "version": "1.0.0",
+  "description": "Self-hosted Twilio + xAI Grok Voice phone agent for AI assistants: outbound/inbound calls, live SSE transcript, private notes, ask_assistant. Docker + Unraid.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "tunnel": "bash scripts/tunnel.sh"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "twilio": "^5.4.5",
+    "ws": "^8.18.1"
+  },
+  "overrides": {
+    "qs": "^6.16.0"
+  },
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/surim0n/twilio-grok-voice-agent"
+  },
+  "keywords": [
+    "twilio",
+    "grok",
+    "xai",
+    "voice-agent",
+    "realtime",
+    "unraid",
+    "docker",
+    "ai-agent",
+    "phone"
+  ]
+}

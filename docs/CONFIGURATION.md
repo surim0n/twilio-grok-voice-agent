@@ -85,6 +85,7 @@ Body JSON:
 - `provider` (optional) — `xai` or `openai` (default `VOICE_PROVIDER`). 400 if unknown or if that provider has no API key. Checked before Twilio is called
 - `model` (optional) — `"mini"` (openai: `OPENAI_REALTIME_MINI_MODEL`) or an explicit model id
 - `softContinue` (optional bool)
+- `callee_is_owner` (optional boolean) — `true` marks the person being called as the owner (see `OWNER_PHONE`). Automatic when `to` equals `OWNER_PHONE`. Any other JSON type is 400.
 - `openerOnConnect` (optional boolean) — omit to follow `DISABLE_OPENER_ON_CONNECT` (default: greet once). `false` skips that greeting. `true` forces it even when `DISABLE_OPENER_ON_CONNECT` is exactly `1`. Any other JSON type, including `"false"`, `0`, and `null`, is 400.
 
 Outbound calls greet once the model has accepted `audio/pcmu` output. The first `session.updated` clears the wait whether or not it reports `audio/pcmu`. The greeting is one `response.create`, and only when that same ack reports output format `audio/pcmu`. An `error` event, or a thrown send of the first `session.update`, clears the wait. The greeting is skipped when the callee is already speaking or already has a transcript line. `DISABLE_OPENER_ON_CONNECT` set to exactly `1` disables the default. Other values, including unset, `0`, and `false`, leave it on.
@@ -365,7 +366,7 @@ MIT — see LICENSE.
 | `QUESTION_WEBHOOK_URL` | | Optional. Every `question` event is also POSTed here (fire-and-forget, 5 s timeout, one retry) so your agent can answer without holding the SSE stream open. Body: `{type:"question", call_id, question_id, question, direction, to, from, recent:[last 8 {speaker,text}], answer_url, ts}`. |
 | `QUESTION_WEBHOOK_SECRET` | | Sent as `Authorization: Bearer <secret>` on webhook POSTs. Required with the URL: if empty, the webhook stays off and one warning is logged. Never logged. `/health` shows `questionWebhook: true/false`. |
 | `ASK_ASSISTANT_TIMEOUT_TEXT` | "No answer from …; don't commit…" | Tool result when the question times out. |
-| `OWNER_PHONE` | | E.164 number for handoffs. Enables the agent's `transfer_to_owner` tool and `POST /calls/{id}/transfer`. Empty = no handoffs. |
+| `OWNER_PHONE` | | E.164 number for handoffs. Enables the agent's `transfer_to_owner` tool and `POST /calls/{id}/transfer`. Also identifies the owner on calls: an outbound call to it, or an inbound call from it (formatting ignored), is an owner call (`calleeIsOwner`), where the agent talks to the owner as its boss, never offers to pass messages along, opens with "Hey <first name>, it's <intro>" unless a greeting is given, and has no handoff. Empty = no handoffs and no owner detection. |
 | `HANDOFF_RING_SECONDS` | `25` | How long `OWNER_PHONE` rings before the AI comes back and offers to take a message. |
 | `INBOUND_CALLS` | `1` | `0` rejects inbound calls with a busy signal (Twilio does not bill rejected calls). |
 | `CALLEE_SETTLE_MS` | `350` | A callee line is emitted on the stream once it has been stable this long (or as soon as the agent starts replying). |

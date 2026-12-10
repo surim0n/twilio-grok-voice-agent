@@ -15,6 +15,9 @@ your agent ── HTTPS + Bearer ──▶ Cloudflare Tunnel ──▶ bridge �
 - **Live:** an SSE stream of every finalized line (`agent` / `callee`) about 0.5–1 s after it is spoken.
 - **Steer:** `POST /calls/{id}/say` injects a private note the voice agent follows on its next turn (never read aloud).
 - **Ask:** the voice agent has an `ask_assistant` tool; your agent answers with `POST /calls/{id}/answer` while the caller holds.
+  Anything the agent can't do or know by itself (look something up, check a system, take an action) goes there instead of a refusal.
+- **Owner aware:** when it calls you (`to` is `OWNER_PHONE`, or `"callee_is_owner": true`) or you call it, it talks to you as its boss:
+  no "I'll pass that along to you", and your requests are instructions.
 - **Handoff:** the voice agent (or your agent via `POST /calls/{id}/transfer`) can connect the call to your own phone, with a
   spoken whisper telling you who it is; if you don't pick up, the AI comes back and takes a message.
 - **Record:** full transcript after the call, with notes, questions and answers marked private.
@@ -106,7 +109,7 @@ The essentials:
 | `VAD_SILENCE_MS` | no | `500` for snappy replies |
 | `AUTO_HANGUP` | no | `1` to hang up after the agent says goodbye |
 | `DATA_DIR` | no | `/data` (mount a volume here) |
-| `OWNER_PHONE` | no | `+14165550123`, enables handoffs to your phone |
+| `OWNER_PHONE` | no | `+14165550123`, enables handoffs to your phone and marks calls to/from it as owner calls |
 | `INBOUND_CALLS` | no | `0` to reject inbound calls (not billed) |
 
 Every other knob (voice activity, barge-in, inbound prompts, timeouts, recording, the security model) is in

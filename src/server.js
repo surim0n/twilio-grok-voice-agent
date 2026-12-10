@@ -60,8 +60,23 @@ const DEFAULT_OUTBOUND_GREETING = buildDefaultOutboundGreeting({
   ownerName: process.env.OWNER_NAME,
 });
 const DATA_DIR = String(process.env.DATA_DIR || '/data').trim();
-/** E.164 number the agent hands calls off to (transfer_to_owner tool and POST /calls/{id}/transfer). Empty = no handoff. */
+/**
+ * The owner's E.164 number. Used for handoff (transfer_to_owner tool and POST /calls/{id}/transfer) and to
+ * recognise the owner on calls (outbound `to` or inbound `From`), so the agent talks to them as its boss.
+ * Empty = no handoff and no automatic owner detection.
+ */
 const OWNER_PHONE = String(process.env.OWNER_PHONE || '').trim();
+
+/** Phone number without formatting characters (spaces, dashes, dots, parentheses). */
+function normalizePhone(value) {
+  return String(value == null ? '' : value).replace(/[\s\-().]/g, '');
+}
+
+/** True when `value` is OWNER_PHONE (ignoring formatting). False when OWNER_PHONE is unset. */
+function isOwnerPhone(value) {
+  const owner = normalizePhone(OWNER_PHONE);
+  return Boolean(owner) && normalizePhone(value) === owner;
+}
 /** Exactly 0 rejects inbound calls (Twilio does not bill rejected calls). */
 const INBOUND_CALLS_ENABLED = String(process.env.INBOUND_CALLS || '1').trim() !== '0';
 const HANDOFF_RING_SECONDS = Number(process.env.HANDOFF_RING_SECONDS || 25);
@@ -739,11 +754,11 @@ const ASK_ASSISTANT_TOOL = {
   type: 'function',
   name: 'ask_assistant',
   description:
-    `Ask ${OPERATOR_LABEL} (a person or agent following this call in text) for a decision or information you do not have, such as which price to accept, a personal detail, or whether to agree to terms. Before calling this, tell the other person something like \"One moment, let me check\" and keep them on the line. The answer comes back as the tool result and can take a minute or more; while you wait, if it is taking a while, say a short natural filler such as "Still checking, bear with me."`,
+    `Ask ${OPERATOR_LABEL} (a person or agent following this call in text) for a decision or information you do not have, such as which price to accept, a personal detail, or whether to agree to terms, and for any request or information you cannot handle on your own (checking systems or servers, looking something up, taking an action). Do not refuse those requests; ask here instead. Before calling this, tell the other person something like \"One moment, let me check\" and keep them on the line. The answer comes back as the tool result and can take a minute or more; while you wait, if it is taking a while, say a short natural filler such as "Still checking, bear with me."`,
   parameters: {
     type: 'object',
     properties: {
-      question: { type: 'string', description: 'The specific question, with the options or numbers involved.' },
+      question: { type: 'string', description: 'A clear, self-contained question: what was asked or needs deciding, with the options, numbers, or context needed to answer it.' },
     },
     required: ['question'],
   },
@@ -1106,7 +1121,7 @@ function resolveStyle({ style }) {
   return 'support';
 }
 
-function buildAiDisclosure(opener = CALLER_OPENER) {
+function buildAiDisclosure(opener = CALLER_OPENER, calleeIsOwner = false) {
   if (SKIP_AI_DISCLOSURE) {
     return '';
   }
@@ -1116,26 +1131,61 @@ function buildAiDisclosure(opener = CALLER_OPENER) {
     'Sound like a friendly local, not a call centre. Never ask "is now a good time".',
     'Open with exactly: "' + opener + '"',
     'Keep it short and casual — do not over-explain or apologize.',
-    ...buildIdentityRules(),
+    ...buildIdentityRules(calleeIsOwner),
   ].join('\n');
 }
 
-/** Who the agent is and how it answers "are you a robot?". Shared by every prompt style. */
-function buildIdentityRules() {
+/**
+ * Who the agent is and how it answers "are you a robot?". Shared by every prompt style.
+ * With the owner on the line the persona is the same; only the "on <owner>'s behalf" framing is dropped.
+ */
+function buildIdentityRules(calleeIsOwner = false) {
   const owner = OWNER_DISPLAY_NAME === 'the owner' ? 'the owner' : OWNER_FIRST_NAME;
   const transfer = OWNER_PHONE ? `to connect them with ${owner} directly (transfer_to_owner) or ` : '';
   return [
-    `- You are ${AGENT_INTRO}, calling on ${owner}'s behalf. Introduce yourself as "${AGENT_INTRO}".`,
+    calleeIsOwner
+      ? `- You are ${AGENT_INTRO}. Introduce yourself as "${AGENT_INTRO}".`
+      : `- You are ${AGENT_INTRO}, calling on ${owner}'s behalf. Introduce yourself as "${AGENT_INTRO}".`,
     '- Never say or hint that you are an AI, a bot, a virtual, digital, or automated assistant, and never say you are a robot. Do not use the words "AI" or "automated" about yourself.',
     `- Never claim to be human, and never claim to be ${OWNER_DISPLAY_NAME}. Do not lie about what you are.`,
-    `- If someone sincerely asks whether you are a robot, an AI, or a real person, do not lie: answer honestly with something like "I'm ${AGENT_INTRO}, I'm calling on ${owner}'s behalf." If they press the question or seem uncomfortable, offer ${transfer}to have ${owner} call them back.`,
+    calleeIsOwner
+      ? `- If they sincerely ask whether you are a robot, an AI, or a real person, do not lie: answer honestly with something like "I'm ${AGENT_INTRO}."`
+      : `- If someone sincerely asks whether you are a robot, an AI, or a real person, do not lie: answer honestly with something like "I'm ${AGENT_INTRO}, I'm calling on ${owner}'s behalf." If they press the question or seem uncomfortable, offer ${transfer}to have ${owner} call them back.`,
   ];
 }
 
-function buildAgentInstructions(goal, context, opener) {
+/**
+ * How to handle requests the agent cannot do or know by itself: route them through ask_assistant instead of refusing.
+ * Shared by every prompt style (every style has the ask_assistant tool).
+ */
+const QUESTION_ROUTING_RULES = [
+  '## When you cannot do or know something yourself',
+  '- If the person on the line asks for something you cannot do or do not know by yourself (checking systems or servers, looking something up, taking an action, or any information you lack), never refuse and never say you cannot. Say a short natural line such as "Let me check on that", then call ask_assistant with a clear, self-contained question (what they asked, plus any context needed to answer it).',
+  '- Keep them on the line while you wait, then relay the answer in your own words.',
+  '- Decide small things yourself without asking: tone, small talk, clarifying questions, or picking between two reasonable options. Do not use ask_assistant for trivia.',
+  '- Never describe how you get answers ("my tool", "the system", "my operator"). Just say "let me check".',
+].join('\n');
+
+/** Extra prompt block when the person on the line is the owner (see OWNER_PHONE and callee_is_owner). */
+function buildOwnerBlock() {
+  return [
+    '## Who you are talking to',
+    `The person on the line is ${OWNER_DISPLAY_NAME}, your boss and the person you work for. Speak to them directly and casually. Never offer to pass a message or note along to them, never take a message for them, never say you are calling on their behalf as if they were a third party. Treat what they ask as instructions to you; if you cannot do it yourself, use ask_assistant (see "When you cannot do or know something yourself"). You may still greet them as ${AGENT_INTRO}.`,
+  ].join('\n');
+}
+
+/** Owner-appropriate first line: "Hey Sam, it's Alex, Sam's assistant." */
+function buildOwnerOpener() {
+  const first = OWNER_DISPLAY_NAME === 'the owner' ? '' : OWNER_FIRST_NAME;
+  return `Hey${first ? ` ${first}` : ''}, it's ${AGENT_INTRO}.`;
+}
+
+function buildAgentInstructions(goal, context, opener, calleeIsOwner = false) {
   const ctx = context ? `\n\nAdditional context:\n${context}` : '';
   return [
-    `You are ${AGENT_INTRO}, on a live phone call on ${OWNER_DISPLAY_NAME}'s behalf.`,
+    calleeIsOwner
+      ? `You are ${AGENT_INTRO}, on a live phone call with ${OWNER_DISPLAY_NAME}.`
+      : `You are ${AGENT_INTRO}, on a live phone call on ${OWNER_DISPLAY_NAME}'s behalf.`,
     `When a live person answers or speaks to you, your first words are exactly: "${opener}"`,
     'If the call is answered by an automated menu, a recording, hold music, or voicemail, do not say that opener to it. Navigate the menu or wait (see "Phone menus"), and say the opener as soon as a live person comes on the line.',
     '',
@@ -1143,39 +1193,45 @@ function buildAgentInstructions(goal, context, opener) {
     String(goal || ''),
     ctx,
     '',
+    ...(calleeIsOwner ? ['', buildOwnerBlock()] : []),
+    '',
     '## Identity',
-    ...buildIdentityRules(),
+    ...buildIdentityRules(calleeIsOwner),
     '',
     '## Rules',
     '- This is a phone call: keep each turn short (one or two sentences), warm, and natural. Never read lists or long paragraphs.',
-    '- Never invent facts, prices, dates, account details, phone numbers, or commitments that are not in the task. If you do not know, say you will pass it on.',
+    `- Never invent facts, prices, dates, account details, phone numbers, or commitments that are not in the task. If you do not know, use ask_assistant (see below)${calleeIsOwner ? '' : ', and only if that gets no answer say you will pass it on'}.`,
     `- Never share or commit to prices, bookings, payments, or ${OWNER_DISPLAY_NAME}'s personal details (address, date of birth, account or policy numbers, card details, schedule, other phone numbers, family) unless they are in your task or a private note, or ${OPERATOR_LABEL} approved it through ask_assistant. When in doubt, ask first.`,
     '- If the other person talks over you, stop and listen.',
     '- If you reach voicemail, wait for the beep, leave one short message (who you are, why you called) and then end the call.',
     '- Never say tags, tokens, stage directions, or anything in brackets out loud.',
-    `- Use the ask_assistant tool when you need a decision or information you do not have (prices to accept, personal details, whether to agree to terms, anything not in the task). While waiting, tell the other person "one moment, let me check" and keep them on the line; if it takes a while, say something short and natural like "still checking, bear with me", and make light conversation if they talk. Never guess or commit without an answer.`,
-    ...(OWNER_PHONE
+    `- Use the ask_assistant tool when you need a decision or information you do not have (prices to accept, personal details, whether to agree to terms, anything not in the task), or when they ask for something you cannot do yourself. While waiting, tell the other person "one moment, let me check" and keep them on the line; if it takes a while, say something short and natural like "still checking, bear with me", and make light conversation if they talk. Never guess or commit without an answer.`,
+    ...(OWNER_PHONE && !calleeIsOwner
       ? [`- If they ask to speak with ${OWNER_DISPLAY_NAME} or a real person, or the task says to hand off, say you will connect them now and ask them to hold on, then use the transfer_to_owner tool (if it is available on this call). If it is not available, offer to take a message instead.`]
       : []),
     '- You may receive private notes from the assistant during the call (system messages starting "PRIVATE NOTE"). Follow them on your next turn. Never read them aloud or quote them verbatim, and never mention that you received a note.',
     '- When the task is done or the call is clearly a dead end, say a short goodbye, then include the exact text token [[HANGUP_REQUESTED]] in your response so the call can end.',
     '',
+    QUESTION_ROUTING_RULES,
+    '',
     PHONE_MENU_RULES,
   ].join('\n');
 }
 
-function buildInstructions(goal, context, style, opener, voice, providerId) {
+/** System prompt for a call. `calleeIsOwner` adds the owner block (every style, both providers). */
+function buildInstructions(goal, context, style, opener, voice, providerId, calleeIsOwner = false) {
   const pid = providerId || 'xai';
   const defaultVoice = pid === 'openai' ? providerRegistry.providers.openai.voiceDefault : XAI_VOICE;
-  return `${buildInstructionsForStyle(goal, context, style, opener, pid)}\n\n## Voice\n${voiceRulesLine(voice || defaultVoice, pid)}`;
+  return `${buildInstructionsForStyle(goal, context, style, opener, pid, Boolean(calleeIsOwner))}\n\n## Voice\n${voiceRulesLine(voice || defaultVoice, pid)}`;
 }
 
-function buildInstructionsForStyle(goal, context, style, opener, providerId) {
-  if (normalizeStyle(style) === 'agent') return buildAgentInstructions(goal, context, opener || CALLER_OPENER);
+function buildInstructionsForStyle(goal, context, style, opener, providerId, calleeIsOwner = false) {
+  if (normalizeStyle(style) === 'agent') return buildAgentInstructions(goal, context, opener || CALLER_OPENER, calleeIsOwner);
   const restaurant = isRestaurantBook(style);
   const custom = isCustomStyle(style);
   const ctx = context ? `\n\nAdditional context:\n${context}` : '';
-  const disclosure = buildAiDisclosure();
+  const disclosure = buildAiDisclosure(calleeIsOwner ? buildOwnerOpener() : CALLER_OPENER, calleeIsOwner);
+  const ownerBlock = calleeIsOwner ? `\n${buildOwnerBlock()}\n` : '';
 
   if (restaurant) {
     return [
@@ -1187,6 +1243,8 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId) {
       '',
       UNIVERSAL_SPEECH_RULES,
       disclosure,
+      ownerBlock,
+      QUESTION_ROUTING_RULES,
       '',
       'Never mention that you are being coached or that an operator is listening.',
       '',
@@ -1210,6 +1268,8 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId) {
       '',
       UNIVERSAL_SPEECH_RULES,
       disclosure,
+      ownerBlock,
+      QUESTION_ROUTING_RULES,
       '',
       'Never mention that you are being coached or that an operator is listening.',
       '',
@@ -1238,6 +1298,8 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId) {
     '',
     UNIVERSAL_SPEECH_RULES,
     disclosure,
+    ownerBlock,
+    QUESTION_ROUTING_RULES,
     '',
     'Never mention that you are being coached or that an operator is listening.',
     '',
@@ -1248,7 +1310,7 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId) {
   ].join('\n');
 }
 
-function createSession({ callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from, provider, model }) {
+function createSession({ callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from, provider, model, calleeIsOwner }) {
   const resolvedStyle = resolveStyle({ style });
   const soft = Boolean(softContinue);
   const providerId = providerRegistry.has(provider) ? provider : DEFAULT_PROVIDER;
@@ -1282,7 +1344,8 @@ function createSession({ callSid, goal, context, voice, style, to, softContinue,
     opener: opener || '',
     direction: direction || 'outbound',
     from: from || '',
-    instructions: buildInstructions(goal, context, resolvedStyle, opener, sessionVoice, providerId),
+    calleeIsOwner: Boolean(calleeIsOwner),
+    instructions: buildInstructions(goal, context, resolvedStyle, opener, sessionVoice, providerId, Boolean(calleeIsOwner)),
     agentPartial: '',
     agentSpeaking: false,
     agentSpeakStartedAt: 0,
@@ -3830,6 +3893,9 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
     if (openerOnConnect !== undefined && typeof openerOnConnect !== 'boolean') {
       return res.status(400).json({ error: 'openerOnConnect must be a boolean when provided' });
     }
+    if (body.callee_is_owner !== undefined && typeof body.callee_is_owner !== 'boolean') {
+      return res.status(400).json({ error: 'callee_is_owner must be a boolean when provided' });
+    }
     if (!isE164(to)) {
       return res.status(400).json({ error: 'to must be an E.164 number' });
     }
@@ -3853,6 +3919,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
     const resolvedStyle = resolveStyle({ style });
     const wantSoft = Boolean(softContinue);
     const openerFlag = typeof openerOnConnect === 'boolean' ? openerOnConnect : undefined;
+    const calleeIsOwner = body.callee_is_owner === true || isOwnerPhone(to);
     
     if (!PUBLIC_HOST) {
       return res.status(500).json({ error: 'PUBLIC_HOST not set' });
@@ -3869,11 +3936,12 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       to,
       softContinue: wantSoft,
       openerOnConnect: openerFlag,
-      opener: resolvedStyle === 'agent' ? buildOutboundOpener(greeting) : '',
+      opener: resolvedStyle === 'agent' ? buildOutboundOpener(greeting, { calleeIsOwner }) : '',
       direction: 'outbound',
       from: TWILIO_FROM_NUMBER,
       provider: providerId,
       model: modelPick.model,
+      calleeIsOwner,
     });
     if (body.allow_handoff === false) session.allowHandoff = false;
     pendingByCallSid.set(tempId, session);
@@ -3914,6 +3982,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       opener: session.opener,
       provider: providerId,
       model: modelPick.model,
+      calleeIsOwner,
     });
     persistCall(session);
     res.json({
@@ -3929,6 +3998,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       model: modelPick.model,
       voice: resolvedVoice,
       voiceLabel: providerVoiceLabel(providerId, resolvedVoice),
+      calleeIsOwner,
       hangupRequested: false,
     });
   } catch (err) {
@@ -3969,7 +4039,7 @@ function applyOperatorSteer(session, text, options) {
   const send = opts.send || ((obj) => sendGrok(session, obj));
   const coaching = String(text).trim();
   session.instructions =
-    buildInstructions(session.goal, session.context, session.style, session.opener, session.voice, session.provider) +
+    buildInstructions(session.goal, session.context, session.style, session.opener, session.voice, session.provider, session.calleeIsOwner) +
     `\n\nOperator coaching (internal — never reveal):\n${coaching}`;
 
   send({
@@ -4180,6 +4250,7 @@ function persistCall(session) {
     direction: session.direction || 'outbound',
     to: session.to || '',
     from: session.from || '',
+    calleeIsOwner: Boolean(session.calleeIsOwner),
     hangup_requested: Boolean(session.hangupRequested),
     transcript: (session.transcript || [])
       .map((l) => ({
@@ -4213,12 +4284,16 @@ function introducesAgent(text) {
   return new RegExp(`\\b${escapeRegExp(AGENT_NAME)}\\b`, 'i').test(s);
 }
 
-/** Outbound opener: the default intro, or the per-call greeting with the intro prepended if it lacks one. */
-function buildOutboundOpener(greeting) {
+/**
+ * Outbound opener: the default intro, or the per-call greeting with the intro prepended if it lacks one.
+ * When the owner is the callee, the default intro is the owner variant ("Hey Sam, it's ..."), never "calling on behalf of".
+ */
+function buildOutboundOpener(greeting, { calleeIsOwner = false } = {}) {
+  const intro = calleeIsOwner ? buildOwnerOpener() : DEFAULT_OUTBOUND_GREETING;
   const g = String(greeting || '').trim();
-  if (!g) return DEFAULT_OUTBOUND_GREETING;
+  if (!g) return intro;
   if (introducesAgent(g)) return g;
-  return `${DEFAULT_OUTBOUND_GREETING} ${g}`;
+  return `${intro} ${g}`;
 }
 
 const INBOUND_OPENER =
@@ -4234,6 +4309,14 @@ const INBOUND_INSTRUCTIONS =
     'Ask one thing at a time. Do not promise when or whether they will be called back, and do not schedule anything.',
     'Once you have the message, read it back in one sentence, thank them, say goodbye, and end the call.',
   ].join('\n');
+
+/** Inbound call from OWNER_PHONE: the owner is calling their own assistant, so no "take a message" script. */
+const OWNER_INBOUND_OPENER = `${buildOwnerOpener()} What can I do for you?`;
+const OWNER_INBOUND_INSTRUCTIONS = [
+  `${OWNER_DISPLAY_NAME} is calling you directly and you answered as ${AGENT_INTRO}.`,
+  'Help with whatever they ask. Keep it short and casual. Anything you cannot do or know yourself, check with ask_assistant and relay the answer.',
+  'When they are done, say goodbye and end the call.',
+].join('\n');
 
 function validateTwilioWebhook(req) {
   if (!TWILIO_AUTH_TOKEN) return false;
@@ -4264,15 +4347,19 @@ app.post('/twilio/voice', (req, res) => {
       return res.type('text/xml').send('<Response><Reject reason="busy"/></Response>');
     }
     const from = String(req.body.From || '');
+    const calleeIsOwner = isOwnerPhone(from);
+    const inboundGoal = calleeIsOwner ? OWNER_INBOUND_INSTRUCTIONS : INBOUND_INSTRUCTIONS;
+    const inboundOpener = calleeIsOwner ? OWNER_INBOUND_OPENER : INBOUND_OPENER;
     const session = createSession({
       callSid,
-      goal: INBOUND_INSTRUCTIONS,
+      goal: inboundGoal,
       style: 'agent',
       to: String(req.body.To || ''),
       from,
-      opener: INBOUND_OPENER,
+      opener: inboundOpener,
       direction: 'inbound',
       provider: inboundProvider(),
+      calleeIsOwner,
     });
     pendingByCallSid.set(callSid, session);
     upsertRecord(callSid, {
@@ -4281,8 +4368,9 @@ app.post('/twilio/voice', (req, res) => {
       to: String(req.body.To || ''),
       status: 'in-progress',
       answered_at: new Date().toISOString(),
-      instructions: INBOUND_INSTRUCTIONS,
-      opener: INBOUND_OPENER,
+      instructions: inboundGoal,
+      opener: inboundOpener,
+      calleeIsOwner,
       provider: session.provider,
       model: session.model,
     });
@@ -4443,6 +4531,8 @@ function scheduleQuestionFiller(qid) {
 const ASK_TIMEOUT_TEXT =
   String(process.env.ASK_ASSISTANT_TIMEOUT_TEXT || '').trim() ||
   `No answer from ${OPERATOR_LABEL}; don't commit to anything, offer to call back or take a message`;
+/** Timeout note when the owner is on the line: no "take a message" for them. */
+const OWNER_ASK_TIMEOUT_TEXT = `No answer from ${OPERATOR_LABEL} yet; tell them briefly you could not get that right now and it will be followed up, don't guess`;
 
 function sseWrite(res, ev) {
   try {
@@ -4612,7 +4702,8 @@ function handleAskAssistant(session, argsRaw, toolCallId) {
   if (!question) question = '(the agent asked without a question)';
   const qid = `q_${crypto.randomBytes(6).toString('hex')}`;
   const q = { session, callSid: session.callSid, toolCallId, gen: session.grokGen, question: '', done: false, timer: null };
-  q.timer = setTimeout(() => resolveQuestion(qid, ASK_TIMEOUT_TEXT, true), ASK_TIMEOUT_MS);
+  const timeoutText = session.calleeIsOwner ? OWNER_ASK_TIMEOUT_TEXT : ASK_TIMEOUT_TEXT;
+  q.timer = setTimeout(() => resolveQuestion(qid, timeoutText, true), ASK_TIMEOUT_MS);
   if (typeof q.timer.unref === 'function') q.timer.unref();
   q.question = question;
   pendingQuestions.set(qid, q);
@@ -4752,7 +4843,8 @@ app.post('/calls/:id/answer', requireBridgeAuth, (req, res) => {
 
 // ─── Handoff: bridge the live call to OWNER_PHONE ───
 function handoffAllowed(session) {
-  return Boolean(OWNER_PHONE) && !(session && session.allowHandoff === false);
+  // No handoff when the owner is already the person on the line (it would dial their own number).
+  return Boolean(OWNER_PHONE) && !(session && (session.allowHandoff === false || session.calleeIsOwner));
 }
 
 function xmlEscape(text) {
@@ -5320,6 +5412,14 @@ module.exports = {
   isKnownVoice,
   availableVoiceNames,
   buildInstructions,
+  buildOwnerBlock,
+  buildOwnerOpener,
+  QUESTION_ROUTING_RULES,
+  normalizePhone,
+  isOwnerPhone,
+  handoffAllowed,
+  OWNER_INBOUND_OPENER,
+  OWNER_INBOUND_INSTRUCTIONS,
   SET_VOICE_TOOL,
   XAI_VOICE,
   isE164,

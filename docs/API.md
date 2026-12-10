@@ -5,7 +5,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 
 | Method and path | Body | Returns |
 | --- | --- | --- |
-| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?}`; `to` in E.164; `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
+| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?, callee_is_owner?}`; `to` in E.164; `callee_is_owner:true` marks the callee as the owner (automatic when `to` is `OWNER_PHONE`; any non-boolean is 400); `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, calleeIsOwner, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
 | `GET /calls/{call_id}` | | Call record (below) |
 | `GET /calls?limit=20` | | Recent calls, newest first, without transcripts |
 | `POST /calls/{call_id}/end` | | `{ok, call_id}`; hangs up |
@@ -69,6 +69,7 @@ deflects honestly ("I'm Robin, Alex's assistant, I'm calling on Alex's behalf", 
   "greeting": "…",
   "provider": "xai",
   "model": "grok-voice-latest",
+  "calleeIsOwner": false,
   "transcript": [
     {"type": "utterance", "speaker": "agent", "text": "Hi there, this is Robin, Alex's assistant. …", "at": "…"},
     {"type": "utterance", "speaker": "callee", "text": "Sure, go ahead.", "at": "…"},
@@ -81,6 +82,9 @@ deflects honestly ("I'm Robin, Alex's assistant, I'm calling on Alex's behalf", 
 
 `status` is Twilio's (`queued`, `ringing`, `in-progress`, `completed`, `busy`, `no-answer`, `failed`, `canceled`).
 `done` is true once it is final.
+`calleeIsOwner` is true when the person on the line is the owner (outbound `to` or inbound `From` equals `OWNER_PHONE`,
+formatting ignored, or `callee_is_owner:true` on `POST /call`). The agent then talks to them as its boss and never offers to
+pass a message along to them; there is no handoff on those calls. `GET /calls` lists it too.
 
 ## Live stream (SSE)
 

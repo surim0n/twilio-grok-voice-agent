@@ -20,6 +20,9 @@ All requests send `Authorization: Bearer <token>`.
 - Only call when your user asked for this call (or this exact campaign) in their own words.
 - Put everything the voice agent needs in `instructions`: names, dates, limits, what it may agree to, and what it must not.
   It will use `ask_assistant` for anything missing. Answer fast; the caller is on hold.
+  It also routes requests it can't handle itself (look something up, check a system, take an action) through `ask_assistant`.
+- Calling your user themselves? It is automatic when `to` is `OWNER_PHONE`; otherwise pass `"callee_is_owner": true` so the agent talks
+  to them as its boss instead of offering to pass messages along.
 - The voice agent introduces itself as your user's assistant (by name if `AGENT_NAME` is set, e.g. "Robin"). It never claims to be human or your
   user; if sincerely asked whether it is a robot it deflects honestly and offers a handoff or callback. Don't instruct it to
   claim to be a person.

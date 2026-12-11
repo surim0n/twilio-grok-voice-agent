@@ -6,7 +6,7 @@ agent's secret store, never in chat or logs.
 ## Tools you have
 
 - `POST BASE/call` with `{"to": "+E164", "instructions": "<the task, with every fact the voice agent may need>", "greeting": "<one short opening sentence>"}` → returns `call_id`. Optional `"provider": "openai"` (or `"xai"`, the usual default) picks the voice API, and `"model": "mini"` the cheaper OpenAI model; on OpenAI calls the voice can't be changed once the agent has spoken.
-- Optional on `/call`: `"task"` (the job in one paragraph) and `"facts": {"share": [...], "ask_first": [...]}`, `"on_voicemail": "leave_message" | "hangup"`, `"voicemail_message"`, `"max_call_minutes"` (default 60), `"max_hold_minutes"` (default 30).
+- Optional on `/call`: `"task"` (the job in one paragraph) and `"facts": {"share": [...], "ask_first": [...]}`, `"amd": false`, `"on_voicemail": "leave_message" | "hangup" | "ignore"`, `"voicemail_message"`, `"max_call_minutes"` (default 60), `"max_hold_minutes"` (default 30).
 - `GET BASE/calls/{call_id}/stream` (SSE) to follow the call live.
 - `POST BASE/calls/{call_id}/say` with `{"note": "..."}` to steer privately. Prefix `URGENT:` only to interrupt.
 - `POST BASE/calls/{call_id}/answer` with `{"question_id": "...", "answer": "..."}` when a `question` event arrives. You have 90 seconds (`QUESTION_TIMEOUT_MS`). If `QUESTION_WEBHOOK_URL` is set the question is also POSTed to you.
@@ -42,7 +42,7 @@ All requests send `Authorization: Bearer <token>`.
   the task allows it (otherwise it asks you), and recaps before hanging up.
 - **Voicemail.** Answering machine detection is on by default: when the greeting ends the agent leaves your
   `voicemail_message` (or a short default) once and hangs up; `"on_voicemail": "hangup"` hangs up without a message. Watch for
-  `{"status":"amd"}` on the stream.
+  `{"status":"amd"}` on the stream. For calls expected to hit phone menus/IVRs use `"amd": false`, or `"on_voicemail": "ignore"`.
 - **Hold.** On long queues the agent waits silently. You get `hold_started` / `hold_ended` events, and after
   `max_hold_minutes` a `hold_cap_reached` event plus a `question` ("On hold for N min, still waiting…"). It keeps waiting
   until `max_call_minutes`; `POST /calls/{id}/end` to give up, or `/answer` it with a note for the agent.

@@ -86,6 +86,8 @@ curl -s -X POST $B/calls/CA…/end -H "$T"
 
 Business calls: add `"task"` and `"facts": {"share": [...], "ask_first": [...]}` so the agent knows what it may say,
 `"on_voicemail"` / `"voicemail_message"` for voicemail, and `"max_call_minutes"` / `"max_hold_minutes"` for long queues.
+For phone menus (IVRs), which voicemail detection can mistake for a machine, send `"amd": false` (no detection) or
+`"on_voicemail": "ignore"` (detect and report, never act).
 After the call `outcome` holds the result (`done`, `partial`, `failed`, `voicemail`, `no_answer`, `needs_owner`) with reference
 numbers, names, dates and next steps, reported by the agent or extracted from the transcript.
 

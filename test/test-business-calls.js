@@ -105,6 +105,14 @@ const off = execFileSync(process.execPath, ['-e', `const s=require(${JSON.string
   env: { ...process.env, ENABLE_AMD: '0', NODE_ENV: 'production' },
 }).toString().trim().split('\n').pop();
 check(off === '{}', 'ENABLE_AMD=0 -> no AMD params');
+const AMD_KEYS = ['machineDetection', 'asyncAmd', 'asyncAmdStatusCallback', 'asyncAmdStatusCallbackMethod'];
+check(JSON.stringify(srv.amdCreateParams(false)) === '{}' && AMD_KEYS.every((k) => k in srv.amdCreateParams(true)), 'amdCreateParams(false) -> no AMD params; (true) -> all four');
+const offOpts = execFileSync(process.execPath, ['-e', `const s=require(${JSON.stringify(path.join(__dirname, '../src/server.js'))});console.log(JSON.stringify([s.validateCallOptions({ amd: true }).amd, s.validateCallOptions({}).amd, s.amdCreateParams(true)]));process.exit(0)`], {
+  env: { ...process.env, ENABLE_AMD: '0', NODE_ENV: 'production' },
+}).toString().trim().split('\n').pop();
+check(offOpts === '[false,false,{}]', 'ENABLE_AMD=0 -> amd:true still off for the call');
+check(srv.validateCallOptions({}).amd === true && srv.validateCallOptions({ amd: false }).amd === false, 'validateCallOptions: amd defaults true, amd:false honoured');
+check(srv.validateCallOptions({ on_voicemail: 'ignore' }).onVoicemail === 'ignore', 'validateCallOptions accepts on_voicemail ignore');
 
 function request(port, method, p, body, extraHeaders) {
   return new Promise((resolve, reject) => {
@@ -171,7 +179,15 @@ const media = (session, payload, n) => {
       check(srv.toolsForSession(s).some((t) => t.name === 'report_outcome'), `[${provider}] report_outcome in the tool list`);
       check(p.timeLimit === 3600 && p.machineDetection === 'DetectMessageEnd' && p.asyncAmd === 'true', `[${provider}] calls.create has timeLimit 3600 and AMD`);
       check(r.json.onVoicemail === 'leave_message' && r.json.maxCallMinutes === 60 && r.json.maxHoldMinutes === 30, `[${provider}] defaults in the response`);
+      check(r.json.amd === true && s.amd === true && AMD_KEYS.every((k) => k in p), `[${provider}] amd default: all four AMD params on create, amd true in response/session`);
     }
+    const noAmd = await request(port, 'POST', '/call', { to: OTHER, instructions: 'Navigate the phone menu', amd: false });
+    const noAmdP = created[created.length - 1];
+    const noAmdRec = (await request(port, 'GET', `/calls/${noAmd.json.call_id}`)).json;
+    check(noAmd.status === 200 && AMD_KEYS.every((k) => !(k in noAmdP)), 'amd:false -> none of the AMD params on create');
+    check(noAmd.json.amd === false && session(noAmd.json.call_id).amd === false && noAmdRec.amd === false, 'amd:false reflected in response, session and record');
+    const ign = await request(port, 'POST', '/call', { to: OTHER, instructions: 'x', on_voicemail: 'ignore' });
+    check(ign.status === 200 && ign.json.onVoicemail === 'ignore' && session(ign.json.call_id).onVoicemail === 'ignore', 'on_voicemail ignore accepted');
     const ownerCall = await request(port, 'POST', '/call', { to: OWNER, instructions: 'Check in' });
     check(session(ownerCall.json.call_id).instructions.includes('not a business') && ownerCall.json.calleeIsOwner === true, 'owner call still detected, gets the owner rules variant');
 
@@ -194,7 +210,9 @@ const media = (session, payload, n) => {
       [{ task: 7 }, /task must be a string/],
       [{ facts: { share: [1] } }, /facts\.share/],
       [{ facts: [] }, /facts must be an object/],
-      [{ on_voicemail: 'shout' }, /on_voicemail must be one of/],
+      [{ on_voicemail: 'shout' }, /on_voicemail must be one of leave_message, hangup, ignore/],
+      [{ amd: 'yes' }, /^amd must be a boolean$/],
+      [{ amd: 0 }, /^amd must be a boolean$/],
       [{ voicemail_message: 3 }, /voicemail_message must be a string/],
       [{ max_call_minutes: 0 }, /max_call_minutes/],
       [{ max_call_minutes: 241 }, /max_call_minutes/],
@@ -323,6 +341,32 @@ const media = (session, payload, n) => {
     await signedPost(port, '/twilio/amd', { CallSid: fx.json.call_id, AnsweredBy: 'fax' });
     await sleep(20);
     check((await request(port, 'GET', `/calls/${fx.json.call_id}`)).json.outcome.outcome === 'failed', 'fax -> hang up, outcome failed');
+
+    // on_voicemail ignore: record + emit, but never act (IVRs that AMD mistakes for machines).
+    for (const ab of ['machine_end_beep', 'machine_end_silence', 'fax', 'machine_start']) {
+      const ic = await request(port, 'POST', '/call', { to: OTHER, instructions: 'Get through the bank menu', on_voicemail: 'ignore' });
+      const is = session(ic.json.call_id);
+      const isent = fakeLive(is);
+      const r = srv.applyAmdResult(ic.json.call_id, ab);
+      const rr = await signedPost(port, '/twilio/amd', { CallSid: ic.json.call_id, AnsweredBy: ab });
+      await sleep(120);
+      const irec = (await request(port, 'GET', `/calls/${ic.json.call_id}`)).json;
+      check(r.ok && r.action === 'ignored' && rr.status === 204, `ignore/${ab}: action 'ignored'`);
+      check(!updates.some((u) => u.sid === ic.json.call_id) && !is.autoHangupPending && !is.voicemailLeaving && !is.voicemailHangupTimer, `ignore/${ab}: no hangup, no voicemail timers`);
+      check(isent.length === 0 && !irec.outcome, `ignore/${ab}: no private note, no response, no outcome`);
+      check(is.answeredBy === ab && irec.answeredBy === ab && irec.events.some((e) => e.type === 'status' && e.status === 'amd' && e.answeredBy === ab), `ignore/${ab}: answeredBy recorded and SSE amd event emitted`);
+    }
+    // Unchanged modes via applyAmdResult directly.
+    const lm = await request(port, 'POST', '/call', { to: OTHER, instructions: 'x' });
+    const lms = session(lm.json.call_id);
+    fakeLive(lms);
+    check(srv.applyAmdResult(lm.json.call_id, 'machine_end_beep').action === 'leave_message', 'leave_message mode unchanged (action leave_message)');
+    clearTimeout(lms.voicemailHangupTimer);
+    const hm = await request(port, 'POST', '/call', { to: OTHER, instructions: 'x', on_voicemail: 'hangup' });
+    fakeLive(session(hm.json.call_id));
+    check(srv.applyAmdResult(hm.json.call_id, 'machine_end_beep').action === 'hangup', 'hangup mode unchanged (action hangup)');
+    const fm = await request(port, 'POST', '/call', { to: OTHER, instructions: 'x' });
+    check(srv.applyAmdResult(fm.json.call_id, 'fax').action === 'hangup', 'fax still hangs up outside ignore mode');
 
     // ── Hold handling (agent style) ──
     const hc = await request(port, 'POST', '/call', { to: OTHER, instructions: 'Wait in the queue', max_hold_minutes: 0.002 });

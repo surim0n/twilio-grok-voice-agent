@@ -1460,7 +1460,7 @@ function buildOtherStyleInstructions(goal, context, style, opener, providerId, c
 
 function createSession({
   callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from, provider, model, calleeIsOwner,
-  task, facts, allowHandoff, onVoicemail, voicemailMessage, maxCallMinutes, maxHoldMinutes,
+  task, facts, allowHandoff, onVoicemail, voicemailMessage, maxCallMinutes, maxHoldMinutes, amd,
 }) {
   const resolvedStyle = resolveStyle({ style });
   const dir = direction || 'outbound';
@@ -1501,7 +1501,8 @@ function createSession({
     allowHandoff: allowHandoff === false ? false : undefined,
     task: task || '',
     facts: facts || null,
-    onVoicemail: onVoicemail === 'hangup' ? 'hangup' : 'leave_message',
+    onVoicemail: ON_VOICEMAIL_VALUES.includes(onVoicemail) ? onVoicemail : 'leave_message',
+    amd: amd === undefined ? ENABLE_AMD : Boolean(amd),
     voicemailMessage: voicemailMessage || '',
     maxCallMinutes: maxCallMinutes || MAX_CALL_MINUTES,
     maxHoldMinutes: maxHoldMinutes || MAX_HOLD_MINUTES,
@@ -4186,9 +4187,12 @@ app.all('/twiml-connect', (req, res) => {
   }
 });
 
-/** Twilio calls.create params for async answering machine detection (empty when ENABLE_AMD=0). */
-function amdCreateParams() {
-  if (!ENABLE_AMD) return {};
+/**
+ * Twilio calls.create params for async answering machine detection.
+ * Empty when ENABLE_AMD=0 or the call asked for `amd: false`.
+ */
+function amdCreateParams(enabled = true) {
+  if (!ENABLE_AMD || enabled === false) return {};
   return {
     machineDetection: 'DetectMessageEnd',
     asyncAmd: 'true',
@@ -4197,12 +4201,16 @@ function amdCreateParams() {
   };
 }
 
-const ON_VOICEMAIL_VALUES = ['leave_message', 'hangup'];
+// `ignore`: AMD results are recorded but never acted on (for IVRs / phone menus that AMD mistakes for machines).
+const ON_VOICEMAIL_VALUES = ['leave_message', 'hangup', 'ignore'];
 const VOICEMAIL_MESSAGE_MAX_CHARS = 1000;
 
-/** Validate on_voicemail, voicemail_message, max_call_minutes, max_hold_minutes (all optional). */
+/** Validate amd, on_voicemail, voicemail_message, max_call_minutes, max_hold_minutes (all optional). */
 function validateCallOptions(body) {
   const b = body || {};
+  if (b.amd !== undefined && typeof b.amd !== 'boolean') return { ok: false, error: 'amd must be a boolean' };
+  // Effective per-call AMD: the env switch wins; `amd: false` turns it off for this call only.
+  const amd = ENABLE_AMD && b.amd !== false;
   let onVoicemail = 'leave_message';
   if (b.on_voicemail !== undefined && b.on_voicemail !== null) {
     if (typeof b.on_voicemail !== 'string' || !ON_VOICEMAIL_VALUES.includes(b.on_voicemail)) {
@@ -4230,7 +4238,7 @@ function validateCallOptions(body) {
   if (!call.ok) return call;
   const hold = minutes('max_hold_minutes', MAX_HOLD_MINUTES);
   if (!hold.ok) return hold;
-  return { ok: true, onVoicemail, voicemailMessage, maxCallMinutes: call.value, maxHoldMinutes: hold.value };
+  return { ok: true, amd, onVoicemail, voicemailMessage, maxCallMinutes: call.value, maxHoldMinutes: hold.value };
 }
 
 app.post('/call', requireBridgeAuth, async (req, res) => {
@@ -4309,6 +4317,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       voicemailMessage: callOpts.voicemailMessage,
       maxCallMinutes: callOpts.maxCallMinutes,
       maxHoldMinutes: callOpts.maxHoldMinutes,
+      amd: callOpts.amd,
     });
     pendingByCallSid.set(tempId, session);
     
@@ -4326,7 +4335,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       record: ENABLE_RECORDING,
       recordingChannels: ENABLE_RECORDING ? 'dual' : undefined,
       timeLimit: Math.round(callOpts.maxCallMinutes * 60),
-      ...amdCreateParams(),
+      ...amdCreateParams(callOpts.amd),
     });
     
     // Update session with real CallSid
@@ -4356,7 +4365,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       on_voicemail: callOpts.onVoicemail,
       max_call_minutes: callOpts.maxCallMinutes,
       max_hold_minutes: callOpts.maxHoldMinutes,
-      amd: ENABLE_AMD,
+      amd: callOpts.amd,
     });
     persistCall(session);
     res.json({
@@ -4376,7 +4385,7 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       onVoicemail: callOpts.onVoicemail,
       maxCallMinutes: callOpts.maxCallMinutes,
       maxHoldMinutes: callOpts.maxHoldMinutes,
-      amd: ENABLE_AMD,
+      amd: callOpts.amd,
       hangupRequested: false,
     });
   } catch (err) {
@@ -5278,14 +5287,17 @@ function applyAmdResult(callSid, answeredBy) {
   const rec = upsertRecord(callSid, { answeredBy: result });
   if (!rec) return { ok: false };
   emitEvent(callSid, { type: 'status', status: 'amd', answeredBy: result, ts: new Date().toISOString() });
-  console.log(`[amd] ${result || '(empty)'} callSid=${callSid}`);
+  const mode = (session && session.onVoicemail) || (rec.on_voicemail === 'ignore' ? 'ignore' : 'leave_message');
+  console.log(`[amd] ${result || '(empty)'} callSid=${callSid}${mode === 'ignore' ? ' (on_voicemail=ignore, no action)' : ''}`);
   let action = 'none';
-  if (result === 'fax') {
+  if (mode === 'ignore') {
+    // Recorded and emitted above; no hangup, no note, no voicemail outcome or timers.
+    action = 'ignored';
+  } else if (result === 'fax') {
     setOutcome(callSid, outcomeLib.blankOutcome('failed', { source: 'status', answeredBy: result, summary: 'A fax machine answered.' }));
     hangupForAmd(session, callSid);
     action = 'hangup';
   } else if (MACHINE_END_RESULTS.has(result)) {
-    const mode = (session && session.onVoicemail) || 'leave_message';
     const live = session && liveSession(callSid);
     if (mode === 'hangup' || !live) {
       setOutcome(callSid, outcomeLib.blankOutcome('voicemail', { source: 'status', answeredBy: result, summary: 'Reached voicemail; hung up without leaving a message.' }));

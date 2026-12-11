@@ -5,7 +5,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 
 | Method and path | Body | Returns |
 | --- | --- | --- |
-| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?, callee_is_owner?, task?, facts?, on_voicemail?, voicemail_message?, max_call_minutes?, max_hold_minutes?}` (see [POST /call options](#post-call-options)); `to` in E.164; `callee_is_owner:true` marks the callee as the owner (automatic when `to` is `OWNER_PHONE`; any non-boolean is 400); `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, calleeIsOwner, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
+| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?, callee_is_owner?, task?, facts?, amd?, on_voicemail?, voicemail_message?, max_call_minutes?, max_hold_minutes?}` (see [POST /call options](#post-call-options)); `to` in E.164; `callee_is_owner:true` marks the callee as the owner (automatic when `to` is `OWNER_PHONE`; any non-boolean is 400); `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, calleeIsOwner, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
 | `GET /calls/{call_id}` | | Call record (below) |
 | `GET /calls?limit=20` | | Recent calls, newest first, without transcripts |
 | `POST /calls/{call_id}/end` | | `{ok, call_id}`; hangs up |
@@ -49,13 +49,14 @@ All optional; existing callers behave as before.
 | --- | --- | --- | --- |
 | `task` | string, max 4000 chars | | The job, rendered into the prompt under `## Your task`. Without `instructions`, `task` is used as the instructions. |
 | `facts` | `{share?: string[], ask_first?: string[]}` (max 50 items, 500 chars each; no other keys) | | Rendered under `## Facts`: `share` items the agent may say; `ask_first` items it must clear through `ask_assistant` before saying. Anything not listed also goes through `ask_assistant`. Stored on the record, left out of `GET /calls`. |
-| `on_voicemail` | `"leave_message"` or `"hangup"` | `leave_message` | What to do when answering machine detection hears the end of a voicemail greeting (see below). |
+| `amd` | boolean | `true` | Answering machine detection for this call. `false` sends no `MachineDetection`/`AsyncAmd*` params to Twilio. Cannot turn it on when `ENABLE_AMD=0`. Non-boolean is 400 `amd must be a boolean`. |
+| `on_voicemail` | `"leave_message"`, `"hangup"` or `"ignore"` | `leave_message` | What to do when answering machine detection hears the end of a voicemail greeting (see below). `ignore` records `answeredBy` and emits the `amd` event but never acts (no hangup, even for `fax`). |
 | `voicemail_message` | string, max 1000 chars | | Message to leave, said word for word. Without it the agent leaves a short one: who it is, who it represents, why, and a callback number only if the task gives one. |
 | `max_call_minutes` | number, > 0 and ≤ 240 | `MAX_CALL_MINUTES` (60) | Hard call length; sent to Twilio as `timeLimit` (seconds). |
 | `max_hold_minutes` | number, > 0 and ≤ 240 | `MAX_HOLD_MINUTES` (30) | After this long on one hold the bridge asks you (below). |
 
 Anything else (wrong type, out of range, unknown `on_voicemail`, unknown `facts` key) is 400 before anything is dialled.
-The response adds `onVoicemail`, `maxCallMinutes`, `maxHoldMinutes` and `amd`.
+The response adds `onVoicemail`, `maxCallMinutes`, `maxHoldMinutes` and `amd` (the effective value for this call, also stored on the record).
 
 ### Business-call rules
 
@@ -68,7 +69,7 @@ behaviour is unchanged (`ENABLE_RECORDING`).
 
 ### Voicemail (answering machine detection)
 
-Outbound calls are created with `MachineDetection=DetectMessageEnd` and `AsyncAmd=true` unless `ENABLE_AMD=0`. The call and
+Outbound calls are created with `MachineDetection=DetectMessageEnd` and `AsyncAmd=true` unless `ENABLE_AMD=0` or the call sets `amd:false`. The call and
 its `<Connect><Stream>` start as usual; Twilio analyses the audio in the background (no extra Media Stream is used, so the
 one-bidirectional-stream-per-call limit is not affected) and POSTs the result to `/twilio/amd`. `answeredBy` is stored on the
 record and emitted as `{"type":"status","status":"amd","answeredBy":"…"}`.
@@ -79,6 +80,8 @@ record and emitted as `{"type":"status","status":"amd","answeredBy":"…"}`.
 | `machine_start` | The agent is told to stay silent until the greeting ends. |
 | `machine_end_beep`, `machine_end_silence`, `machine_end_other` | `leave_message`: the agent leaves the message now, then the bridge hangs up once it has played (60 s backstop). `hangup`: the bridge hangs up. Outcome `voicemail` either way. |
 | `fax` | Hang up, outcome `failed`. |
+
+With `on_voicemail:"ignore"` every result is recorded and emitted only: no note, no hangup, no outcome.
 
 Twilio bills AMD per call, and the machine result takes a few seconds (the end-of-greeting result waits for the beep or
 silence). The transcript heuristics that keep the opener off voicemail greetings still apply when AMD is off or undecided.

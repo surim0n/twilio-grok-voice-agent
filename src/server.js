@@ -23,6 +23,8 @@ const WebSocket = require('ws');
 const twilio = require('twilio');
 const { buildQuestionPayload, createQuestionWebhook } = require('./question-webhook');
 const { createProviderRegistry, OPENAI_VOICES } = require('./providers');
+const outcomeLib = require('./outcome');
+const { REPORT_OUTCOME_TOOL } = outcomeLib;
 
 const PORT = Number(process.env.PORT || 3000);
 const OWNER_DISPLAY_NAME = String(process.env.OWNER_NAME || 'the owner').trim();
@@ -97,6 +99,24 @@ const ALLOW_UNAUTHENTICATED_OPERATOR = process.env.ALLOW_UNAUTHENTICATED_OPERATO
 const ENABLE_RECORDING = process.env.ENABLE_RECORDING === '1';
 const SKIP_AI_DISCLOSURE = process.env.SKIP_AI_DISCLOSURE === '1';
 const LOG_TRANSCRIPTS = process.env.LOG_TRANSCRIPTS === '1';
+/** Twilio answering machine detection on outbound calls (async, DetectMessageEnd). Exactly 0 disables. */
+const ENABLE_AMD = String(process.env.ENABLE_AMD || '1').trim() !== '0';
+/** Post-call outcome extraction from the transcript when the agent did not call report_outcome. Exactly 0 disables. */
+const ENABLE_OUTCOME_EXTRACTION = String(process.env.ENABLE_OUTCOME_EXTRACTION || '1').trim() !== '0';
+const OUTCOME_MODEL_XAI = String(process.env.OUTCOME_MODEL_XAI || '').trim() || 'grok-3-mini';
+const OUTCOME_MODEL_OPENAI = String(process.env.OUTCOME_MODEL_OPENAI || '').trim() || 'gpt-4.1-mini';
+const OUTCOME_TIMEOUT_MS = positiveNumber(process.env.OUTCOME_TIMEOUT_MS, 20000);
+/** Upper bound for max_call_minutes (and MAX_CALL_MINUTES). */
+const MAX_CALL_MINUTES_LIMIT = 240;
+/** Default call length cap in minutes; also sent to Twilio as timeLimit. POST /call max_call_minutes overrides it. */
+const MAX_CALL_MINUTES = Math.min(positiveNumber(process.env.MAX_CALL_MINUTES, 60), MAX_CALL_MINUTES_LIMIT);
+/** Minutes on hold before the operator is asked whether to keep waiting. POST /call max_hold_minutes overrides it. */
+const MAX_HOLD_MINUTES = Math.min(positiveNumber(process.env.MAX_HOLD_MINUTES, 30), MAX_CALL_MINUTES_LIMIT);
+
+function positiveNumber(raw, fallback) {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
 
 /**
  * Mask phone number for safe logging (show last 4 digits only).
@@ -1166,6 +1186,114 @@ const QUESTION_ROUTING_RULES = [
   '- Never describe how you get answers ("my tool", "the system", "my operator"). Just say "let me check".',
 ].join('\n');
 
+/**
+ * Rules for outbound calls to businesses and other third parties (agent and support styles).
+ * With the owner on the line the third-party parts are dropped; read-back and the outcome step stay.
+ * `allowTransfer` is false when there is nobody to transfer to (no OWNER_PHONE, or allow_handoff false):
+ * the agent then offers a callback instead.
+ */
+function buildBusinessCallRules({ calleeIsOwner = false, allowTransfer = Boolean(OWNER_PHONE) } = {}) {
+  const owner = OWNER_DISPLAY_NAME;
+  const readBack = [
+    '- If you are not sure what they said, ask them to repeat it. Never guess a number, date or name.',
+    '- Read numbers digit by digit in groups of three or four, slowly, e.g. "four one six, five five five, zero one two three". Spell names and codes with the phone alphabet ("D as in David"), and say letter and digit pairs separately.',
+  ];
+  if (calleeIsOwner) {
+    return [
+      '## Business calls',
+      `This call is with ${owner}, not a business, so the third-party call rules do not apply. Still:`,
+      '- Ask for one thing at a time. Keep each turn to one or two sentences.',
+      ...readBack,
+      '- When they give you a number, name or date to note, repeat it back and wait for "yes".',
+      '- Before you hang up, record the outcome with the report_outcome tool, then say a short goodbye and end the call.',
+    ].join('\n');
+  }
+  const transferOffer = allowTransfer
+    ? `offer to transfer them to ${owner} (transfer_to_owner) or to have ${owner} call them back`
+    : `offer to have ${owner} call them back`;
+  return [
+    '## Business calls',
+    `Goal: get the task done for ${owner} in as few turns as possible, politely, then hang up.`,
+    'Before you talk',
+    '- If an automated system, recording, hold music or voicemail answers, do not give your opener until a live person speaks.',
+    `- You are calling on ${owner}'s behalf. Say who you are and why you are calling in one sentence. Share only what the task allows.`,
+    '- Facts you may share: only items listed under "Share" in your task or approved through ask_assistant. Anything under "Ask first", or anything not listed, goes to ask_assistant before you say it.',
+    'During the call',
+    '- Ask for one thing at a time. Keep each turn to one or two sentences.',
+    '- Never agree to, accept or give a price, fee, date, booking, cancellation, payment, contract or renewal unless the task says you may or ask_assistant approves it. For a retention offer, a change of terms or an upsell, say you will confirm and use ask_assistant.',
+    '- Never read a card number or PIN aloud. Ask for a payment link or an invoice by email instead, and ask_assistant.',
+    ...readBack,
+    '- When they give you a reference, confirmation or case number, name, extension, direct line or date, repeat it back and wait for "yes". If corrected, repeat the full corrected value and confirm again.',
+    `- For identity checks (date of birth, address, policy or account number) give only what the task includes. If they ask for more, say you need to check and use ask_assistant. If they will not proceed without ${owner} on the line, ${transferOffer}.`,
+    '- If you are asked to hold, say "sure, thanks", then wait silently.',
+    '- If a person offers a callback, says to call another number or asks you to go online, note the details, then confirm and end politely.',
+    'Before you hang up',
+    '- Recap what was agreed and what happens next, with any reference numbers, names and dates, then ask "is there anything else I should know?"',
+    '- Do not hang up before you have a reference number, name and next step, or a clear "no" or "can\'t help".',
+    '- If they decline, can\'t help or need the owner, ask for the best next step (direct line, department, hours) and write it down.',
+    '- Record the outcome with the report_outcome tool, then say a short thanks and goodbye and end the call.',
+    'Voicemail',
+    '- If you reach voicemail, wait for the beep, then leave the approved message once (who you are, who you represent, why, and the callback number if one was provided), and hang up. Don\'t leave sensitive details.',
+    'If you can\'t proceed',
+    '- Wrong number, refusal, identity mismatch, or any threat: end the call politely and report it.',
+    `- If asked "are you a robot?", don't deny it. Say you are ${owner}'s assistant and ${transferOffer}.`,
+    '- If told "this call is recorded", just continue.',
+  ].join('\n');
+}
+
+/** Longest accepted POST /call `task`, and per-item / item-count limits for `facts`. */
+const TASK_MAX_CHARS = 4000;
+const FACT_MAX_CHARS = 500;
+const FACTS_MAX_ITEMS = 50;
+
+/**
+ * Validate POST /call `task` and `facts`. Returns {ok, task, facts} or {ok:false, error}.
+ * facts = { share?: string[], ask_first?: string[] }; no other keys.
+ */
+function validateTaskFacts(task, facts) {
+  if (task !== undefined && task !== null) {
+    if (typeof task !== 'string') return { ok: false, error: 'task must be a string' };
+    if (task.length > TASK_MAX_CHARS) return { ok: false, error: `task must be at most ${TASK_MAX_CHARS} characters` };
+  }
+  let clean = null;
+  if (facts !== undefined && facts !== null) {
+    if (typeof facts !== 'object' || Array.isArray(facts)) return { ok: false, error: 'facts must be an object with share and/or ask_first arrays' };
+    const unknown = Object.keys(facts).filter((k) => k !== 'share' && k !== 'ask_first');
+    if (unknown.length) return { ok: false, error: `facts has unknown key "${unknown[0].slice(0, 40)}" (use share, ask_first)` };
+    clean = { share: [], ask_first: [] };
+    for (const key of ['share', 'ask_first']) {
+      const v = facts[key];
+      if (v === undefined || v === null) continue;
+      if (!Array.isArray(v)) return { ok: false, error: `facts.${key} must be an array of strings` };
+      if (v.length > FACTS_MAX_ITEMS) return { ok: false, error: `facts.${key} must have at most ${FACTS_MAX_ITEMS} items` };
+      for (const item of v) {
+        if (typeof item !== 'string') return { ok: false, error: `facts.${key} must be an array of strings` };
+        if (item.length > FACT_MAX_CHARS) return { ok: false, error: `facts.${key} items must be at most ${FACT_MAX_CHARS} characters` };
+        const t = item.trim();
+        if (t) clean[key].push(t);
+      }
+    }
+  }
+  const t = typeof task === 'string' ? task.trim() : '';
+  return { ok: true, task: t, facts: clean };
+}
+
+/** "## Your task" + "## Facts" block from POST /call task/facts. Empty string when neither is set. */
+function renderTaskFacts(task, facts) {
+  const out = [];
+  const t = String(task || '').trim();
+  if (t) out.push('## Your task', t);
+  const share = (facts && facts.share) || [];
+  const askFirst = (facts && facts.ask_first) || [];
+  if (share.length || askFirst.length) {
+    if (out.length) out.push('');
+    out.push('## Facts');
+    if (share.length) out.push('Share: You may share:', ...share.map((s) => `- ${s}`));
+    if (askFirst.length) out.push(`Ask first: Ask ${OPERATOR_LABEL} via ask_assistant before sharing:`, ...askFirst.map((s) => `- ${s}`));
+  }
+  return out.join('\n');
+}
+
 /** Extra prompt block when the person on the line is the owner (see OWNER_PHONE and callee_is_owner). */
 function buildOwnerBlock() {
   return [
@@ -1180,8 +1308,10 @@ function buildOwnerOpener() {
   return `Hey${first ? ` ${first}` : ''}, it's ${AGENT_INTRO}.`;
 }
 
-function buildAgentInstructions(goal, context, opener, calleeIsOwner = false) {
+function buildAgentInstructions(goal, context, opener, calleeIsOwner = false, opts = {}) {
   const ctx = context ? `\n\nAdditional context:\n${context}` : '';
+  const outbound = (opts.direction || 'outbound') !== 'inbound';
+  const taskFacts = renderTaskFacts(opts.task, opts.facts);
   return [
     calleeIsOwner
       ? `You are ${AGENT_INTRO}, on a live phone call with ${OWNER_DISPLAY_NAME}.`
@@ -1192,6 +1322,7 @@ function buildAgentInstructions(goal, context, opener, calleeIsOwner = false) {
     '## Task',
     String(goal || ''),
     ctx,
+    ...(taskFacts ? ['', taskFacts] : []),
     '',
     ...(calleeIsOwner ? ['', buildOwnerBlock()] : []),
     '',
@@ -1203,30 +1334,44 @@ function buildAgentInstructions(goal, context, opener, calleeIsOwner = false) {
     `- Never invent facts, prices, dates, account details, phone numbers, or commitments that are not in the task. If you do not know, use ask_assistant (see below)${calleeIsOwner ? '' : ', and only if that gets no answer say you will pass it on'}.`,
     `- Never share or commit to prices, bookings, payments, or ${OWNER_DISPLAY_NAME}'s personal details (address, date of birth, account or policy numbers, card details, schedule, other phone numbers, family) unless they are in your task or a private note, or ${OPERATOR_LABEL} approved it through ask_assistant. When in doubt, ask first.`,
     '- If the other person talks over you, stop and listen.',
-    '- If you reach voicemail, wait for the beep, leave one short message (who you are, why you called) and then end the call.',
+    ...(outbound
+      ? []
+      : ['- If you reach voicemail, wait for the beep, leave one short message (who you are, why you called) and then end the call.']),
     '- Never say tags, tokens, stage directions, or anything in brackets out loud.',
     `- Use the ask_assistant tool when you need a decision or information you do not have (prices to accept, personal details, whether to agree to terms, anything not in the task), or when they ask for something you cannot do yourself. While waiting, tell the other person "one moment, let me check" and keep them on the line; if it takes a while, say something short and natural like "still checking, bear with me", and make light conversation if they talk. Never guess or commit without an answer.`,
     ...(OWNER_PHONE && !calleeIsOwner
       ? [`- If they ask to speak with ${OWNER_DISPLAY_NAME} or a real person, or the task says to hand off, say you will connect them now and ask them to hold on, then use the transfer_to_owner tool (if it is available on this call). If it is not available, offer to take a message instead.`]
       : []),
     '- You may receive private notes from the assistant during the call (system messages starting "PRIVATE NOTE"). Follow them on your next turn. Never read them aloud or quote them verbatim, and never mention that you received a note.',
-    '- When the task is done or the call is clearly a dead end, say a short goodbye, then include the exact text token [[HANGUP_REQUESTED]] in your response so the call can end.',
+    '- When the task is done or the call is clearly a dead end, call report_outcome, then say a short goodbye and include the exact text token [[HANGUP_REQUESTED]] in your response so the call can end.',
     '',
     QUESTION_ROUTING_RULES,
+    ...(outbound ? ['', buildBusinessCallRules({ calleeIsOwner, allowTransfer: opts.allowTransfer })] : []),
     '',
     PHONE_MENU_RULES,
   ].join('\n');
 }
 
-/** System prompt for a call. `calleeIsOwner` adds the owner block (every style, both providers). */
-function buildInstructions(goal, context, style, opener, voice, providerId, calleeIsOwner = false) {
+/**
+ * System prompt for a call. `calleeIsOwner` adds the owner block (every style, both providers).
+ * opts: { direction ('outbound' default | 'inbound'), task, facts, allowTransfer }.
+ * Outbound agent and support calls get the "## Business calls" rules; every style gets task/facts.
+ */
+function buildInstructions(goal, context, style, opener, voice, providerId, calleeIsOwner = false, opts = {}) {
   const pid = providerId || 'xai';
   const defaultVoice = pid === 'openai' ? providerRegistry.providers.openai.voiceDefault : XAI_VOICE;
-  return `${buildInstructionsForStyle(goal, context, style, opener, pid, Boolean(calleeIsOwner))}\n\n## Voice\n${voiceRulesLine(voice || defaultVoice, pid)}`;
+  const o = { direction: 'outbound', allowTransfer: Boolean(OWNER_PHONE) && !calleeIsOwner, ...(opts || {}) };
+  return `${buildInstructionsForStyle(goal, context, style, opener, pid, Boolean(calleeIsOwner), o)}\n\n## Voice\n${voiceRulesLine(voice || defaultVoice, pid)}`;
 }
 
-function buildInstructionsForStyle(goal, context, style, opener, providerId, calleeIsOwner = false) {
-  if (normalizeStyle(style) === 'agent') return buildAgentInstructions(goal, context, opener || CALLER_OPENER, calleeIsOwner);
+function buildInstructionsForStyle(goal, context, style, opener, providerId, calleeIsOwner = false, opts = {}) {
+  if (normalizeStyle(style) === 'agent') return buildAgentInstructions(goal, context, opener || CALLER_OPENER, calleeIsOwner, opts);
+  const body = buildOtherStyleInstructions(goal, context, style, opener, providerId, calleeIsOwner, opts);
+  const taskFacts = renderTaskFacts(opts.task, opts.facts);
+  return taskFacts ? `${body}\n\n${taskFacts}` : body;
+}
+
+function buildOtherStyleInstructions(goal, context, style, opener, providerId, calleeIsOwner = false, opts = {}) {
   const restaurant = isRestaurantBook(style);
   const custom = isCustomStyle(style);
   const ctx = context ? `\n\nAdditional context:\n${context}` : '';
@@ -1249,7 +1394,7 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId, cal
       'Never mention that you are being coached or that an operator is listening.',
       '',
       'When the reservation is confirmed OR clearly impossible,',
-      'confirm the key details briefly, thank them, say goodbye, then include the exact token [[HANGUP_REQUESTED]]',
+      'confirm the key details briefly, call report_outcome, thank them, say goodbye, then include the exact token [[HANGUP_REQUESTED]]',
       'in your spoken or textual response so the bridge can detect it.',
       'Do NOT hang up yourself — wait for the operator to approve hangup.',
     ].join('\n');
@@ -1274,7 +1419,7 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId, cal
       'Never mention that you are being coached or that an operator is listening.',
       '',
       'When the goal succeeds OR the call is a clear dead-end (wrong number, closed permanently, hostile hangup),',
-      'say a brief polite closing if appropriate, then include the exact token [[HANGUP_REQUESTED]]',
+      'call report_outcome, say a brief polite closing if appropriate, then include the exact token [[HANGUP_REQUESTED]]',
       'in your spoken or textual response so the bridge can detect it.',
       'Do NOT hang up yourself — wait for the operator to approve hangup.',
     ].join('\n');
@@ -1300,18 +1445,26 @@ function buildInstructionsForStyle(goal, context, style, opener, providerId, cal
     disclosure,
     ownerBlock,
     QUESTION_ROUTING_RULES,
+    ...((opts.direction || 'outbound') !== 'inbound'
+      ? ['', buildBusinessCallRules({ calleeIsOwner, allowTransfer: opts.allowTransfer })]
+      : []),
     '',
     'Never mention that you are being coached or that an operator is listening.',
     '',
     'When the errand succeeds OR the call is a clear dead-end (wrong number, closed permanently, hostile hangup),',
-    'say a brief polite closing if appropriate, then include the exact token [[HANGUP_REQUESTED]]',
+    'call report_outcome, say a brief polite closing if appropriate, then include the exact token [[HANGUP_REQUESTED]]',
     'in your spoken or textual response so the bridge can detect it.',
     'Do NOT hang up yourself — wait for the operator to approve hangup.',
   ].join('\n');
 }
 
-function createSession({ callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from, provider, model, calleeIsOwner }) {
+function createSession({
+  callSid, goal, context, voice, style, to, softContinue, openerOnConnect, opener, direction, from, provider, model, calleeIsOwner,
+  task, facts, allowHandoff, onVoicemail, voicemailMessage, maxCallMinutes, maxHoldMinutes,
+}) {
   const resolvedStyle = resolveStyle({ style });
+  const dir = direction || 'outbound';
+  const allowTransfer = Boolean(OWNER_PHONE) && !calleeIsOwner && allowHandoff !== false;
   const soft = Boolean(softContinue);
   const providerId = providerRegistry.has(provider) ? provider : DEFAULT_PROVIDER;
   const sessionVoice = resolveProviderVoice(providerId, voice);
@@ -1342,10 +1495,31 @@ function createSession({ callSid, goal, context, voice, style, to, softContinue,
     consecutiveNonSpeech: 0,
     startedAt: Date.now(),
     opener: opener || '',
-    direction: direction || 'outbound',
+    direction: dir,
     from: from || '',
     calleeIsOwner: Boolean(calleeIsOwner),
-    instructions: buildInstructions(goal, context, resolvedStyle, opener, sessionVoice, providerId, Boolean(calleeIsOwner)),
+    allowHandoff: allowHandoff === false ? false : undefined,
+    task: task || '',
+    facts: facts || null,
+    onVoicemail: onVoicemail === 'hangup' ? 'hangup' : 'leave_message',
+    voicemailMessage: voicemailMessage || '',
+    maxCallMinutes: maxCallMinutes || MAX_CALL_MINUTES,
+    maxHoldMinutes: maxHoldMinutes || MAX_HOLD_MINUTES,
+    answeredBy: '',
+    outcome: null,
+    holdArmed: true,
+    holdStartedAt: 0,
+    holdSecondsDone: 0,
+    holdEvents: 0,
+    holdExitAt: 0,
+    holdEndTimer: null,
+    holdCapTimer: null,
+    instructions: buildInstructions(goal, context, resolvedStyle, opener, sessionVoice, providerId, Boolean(calleeIsOwner), {
+      direction: dir,
+      task,
+      facts,
+      allowTransfer,
+    }),
     agentPartial: '',
     agentSpeaking: false,
     agentSpeakStartedAt: 0,
@@ -1761,6 +1935,7 @@ function applyFastAnswerVad(session) {
     session.consecutiveNonSpeech = 0;
     console.log(`[hold] exit hold mode (human greeting) callSid=${session.callSid}`);
   }
+  if (session.holdStartedAt) endHoldEpisode(session, 'human greeting');
   session.fastAnswerVadApplied = true;
   sendGrok(session, {
     type: 'session.update',
@@ -1931,6 +2106,7 @@ function appendTranscript(session, role, text) {
         console.log(`[transcript] ${role}: ${prev.text.slice(0, 120)}`);
       }
       if (role === 'them' || role === 'user') {
+        noteHoldContextFromCallee(session, prev.text);
         updateDtmfLockFromFarEnd(session, prev.text, session.transcript.length - 1);
         maybeMarkTransferOffer(session, prev.text);
         maybeHoldOpenerOnMenu(session, prev.text);
@@ -1946,6 +2122,7 @@ function appendTranscript(session, role, text) {
     console.log(`[transcript] ${role}: ${line.text.slice(0, 120)}`);
   }
   if (role === 'them' || role === 'user') {
+    noteHoldContextFromCallee(session, line.text);
     updateDtmfLockFromFarEnd(session, line.text, session.transcript.length - 1);
     maybeMarkTransferOffer(session, line.text);
     maybeHoldOpenerOnMenu(session, line.text);
@@ -2212,8 +2389,96 @@ function analyzeMulawEnergy(b64) {
   }
 }
 
+/** A person (not a menu) asking us to hold or announcing a transfer: hold music may follow. */
+const HOLD_REQUEST_RE = /\b(hold on|please hold|hold please|one moment|just a moment|bear with me|put you on hold|on hold|hold the line|stay on the line|let me (?:transfer|put you through|connect) you|transferring you|i'?ll transfer you|putting you through)\b/i;
+/** Recorded queue messages that play between hold music tracks. */
+const QUEUE_MESSAGE_RE = /\b(your call is important|appreciate your patience|thank you for (?:your patience|holding|waiting)|next available|answered in the order|in the order (?:it was|they were) received|wait time|currently (?:experiencing|assisting)|high (?:call )?volume|shortly|stay on the line|remain on the line)\b/i;
+/**
+ * Hold music has to stay off for this long before the hold is counted as over (queue messages between
+ * tracks). The hold end is backdated to when the music stopped. A live person's greeting ends it at once.
+ */
+const HOLD_END_MS = 15000;
+
+/**
+ * Agent-style calls only enter hold mode when hold is plausible: before any person has spoken, or after a
+ * menu, a queue announcement, or someone saying "please hold" / "let me transfer you". Anything else a
+ * person says means a conversation is going on, so steady background noise is never mistaken for hold music.
+ */
+function noteHoldContextFromCallee(session, text) {
+  if (!session) return;
+  const s = String(text || '').trim();
+  if (!s) return;
+  if (looksLikeIvrMenu(s) || looksLikeHoldOrQueueAnnouncement(s) || HOLD_REQUEST_RE.test(s) || QUEUE_MESSAGE_RE.test(s)) {
+    session.holdArmed = true;
+    return;
+  }
+  if (session.holdStartedAt) {
+    // During a hold only a clear live-person cue ends it (recorded messages also play between tracks).
+    if (!session.holdMode && (hasHumanGreetingCueOrQuestion(s) || looksLikeLiveHumanPickup(s))) {
+      session.holdArmed = false;
+      endHoldEpisode(session, 'human speech');
+    }
+    return;
+  }
+  // A person is talking to us: steady noise from here on is not hold music.
+  if (s.split(/\s+/).length >= 2 || hasHumanGreetingCueOrQuestion(s)) session.holdArmed = false;
+}
+
+function startHoldEpisode(session) {
+  if (session.holdEndTimer) {
+    clearTimeout(session.holdEndTimer);
+    session.holdEndTimer = null;
+  }
+  session.holdExitAt = 0;
+  if (session.holdStartedAt) return;
+  session.holdStartedAt = Date.now();
+  session.holdEvents = (session.holdEvents || 0) + 1;
+  session.holdCapNotified = false;
+  emitEvent(session.callSid, { type: 'status', status: 'hold_started', holdEvents: session.holdEvents, ts: new Date().toISOString() });
+  const capMs = (session.maxHoldMinutes || MAX_HOLD_MINUTES) * 60000;
+  clearTimeout(session.holdCapTimer);
+  session.holdCapTimer = setTimeout(() => onHoldCapReached(session), capMs);
+  if (typeof session.holdCapTimer.unref === 'function') session.holdCapTimer.unref();
+  schedulePersist(session);
+}
+
+function endHoldEpisode(session, why) {
+  if (!session || !session.holdStartedAt) return;
+  if (session.holdEndTimer) {
+    clearTimeout(session.holdEndTimer);
+    session.holdEndTimer = null;
+  }
+  clearTimeout(session.holdCapTimer);
+  session.holdCapTimer = null;
+  const endAt = session.holdExitAt && session.holdExitAt >= session.holdStartedAt ? session.holdExitAt : Date.now();
+  const secs = Math.max(0, Math.round((endAt - session.holdStartedAt) / 1000));
+  session.holdSecondsDone = (session.holdSecondsDone || 0) + secs;
+  session.holdStartedAt = 0;
+  session.holdExitAt = 0;
+  console.log(`[hold] hold ended (${why || 'music stopped'}) after ${secs}s callSid=${session.callSid}`);
+  emitEvent(session.callSid, { type: 'status', status: 'hold_ended', holdSeconds: secs, totalHoldSeconds: session.holdSecondsDone, ts: new Date().toISOString() });
+  schedulePersist(session);
+}
+
+/** Total seconds on hold so far, including a hold in progress. */
+function holdSecondsTotal(session) {
+  const cur = session.holdStartedAt ? Math.round((Date.now() - session.holdStartedAt) / 1000) : 0;
+  return (session.holdSecondsDone || 0) + cur;
+}
+
+function onHoldCapReached(session) {
+  session.holdCapTimer = null;
+  if (!session.holdStartedAt || session.holdCapNotified) return;
+  session.holdCapNotified = true;
+  const mins = Math.round((Date.now() - session.holdStartedAt) / 60000);
+  emitEvent(session.callSid, { type: 'status', status: 'hold_cap_reached', holdMinutes: mins, ts: new Date().toISOString() });
+  const text = `On hold for ${mins} min, still waiting; end with POST /calls/${session.callSid}/end`;
+  console.log(`[hold] cap reached after ${mins} min callSid=${session.callSid}`);
+  raiseOperatorQuestion(session, text, 'hold_cap');
+}
+
 function maybeEnterHoldMode(session, mediaB64) {
-  if (session && session.style === 'agent') return;
+  const agentStyle = session && session.style === 'agent';
   // Grace period: do not run hold heuristics for the first several seconds.
   // Inbound near-silence while the callee listens to our greeting is normal;
   // treating it as hold + Twilio "clear" was cutting out the first sentence.
@@ -2235,10 +2500,14 @@ function maybeEnterHoldMode(session, mediaB64) {
       session.holdMode = false;
       console.log(`[hold] exit hold mode callSid=${session.callSid}`);
       raiseVad(session, false);
+      noteHoldMusicStopped(session);
     }
   }
 
-  if (!session.holdMode && session.consecutiveNonSpeech >= HOLD_FRAMES) {
+  // Agent-style calls need twice the sustained music, and only where hold is plausible (see noteHoldContextFromCallee).
+  const framesNeeded = agentStyle ? HOLD_FRAMES * 2 : HOLD_FRAMES;
+  if (agentStyle && !session.holdArmed) return;
+  if (!session.holdMode && session.consecutiveNonSpeech >= framesNeeded) {
     session.holdMode = true;
     console.log(
       `[hold] enter hold mode callSid=${session.callSid} — raise VAD only (no Twilio clear)`
@@ -2246,7 +2515,20 @@ function maybeEnterHoldMode(session, mediaB64) {
     // Raise VAD so we don't babble over hold music, but do NOT clear/cancel
     // outbound audio (that caused the "cuts out after a few seconds" bug).
     raiseVad(session, true);
+    startHoldEpisode(session);
   }
+}
+
+/** Music stopped: end the hold unless it comes back within HOLD_END_MS (announcements between tracks). */
+function noteHoldMusicStopped(session) {
+  if (!session.holdStartedAt) return;
+  session.holdExitAt = Date.now();
+  if (session.holdEndTimer) clearTimeout(session.holdEndTimer);
+  session.holdEndTimer = setTimeout(() => {
+    session.holdEndTimer = null;
+    if (!session.holdMode) endHoldEpisode(session, 'music stopped');
+  }, HOLD_END_MS);
+  if (typeof session.holdEndTimer.unref === 'function') session.holdEndTimer.unref();
 }
 
 function noteGrokTrace(session, dir, type) {
@@ -2423,7 +2705,7 @@ function raiseVad(session, hold) {
 
 /** Tools offered on this call. Defined once; the provider adapter translates them. */
 function toolsForSession(session) {
-  const tools = [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL];
+  const tools = [PRESS_DIGITS_TOOL, ASK_ASSISTANT_TOOL, REPORT_OUTCOME_TOOL];
   // OpenAI can't change voice once audio has played, so it gets no set_voice tool.
   if (providerFor(session).capabilities.midCallVoiceSwitch) tools.push(SET_VOICE_TOOL);
   if (handoffAllowed(session)) tools.push(TRANSFER_TOOL);
@@ -2668,6 +2950,14 @@ function handleGrokEvent(session, event, deps) {
         const now = Date.now();
         // Keypad tones are playing on this stream: drop agent audio so it never queues behind or over them.
         if (session.dtmfPlaybackUntil && now < session.dtmfPlaybackUntil) break;
+        // Agent-style call on hold music: never speak into it. Drop the audio and cancel the reply once.
+        if (session.holdMode && session.style === 'agent') {
+          if (!session.holdResponseCancelled) {
+            session.holdResponseCancelled = true;
+            cancelGrokResponse(session, 'on hold');
+          }
+          break;
+        }
         if (!session.agentSpeaking) session.agentSpeakStartedAt = now;
         session.agentSpeaking = true;
         session.lastAgentAudioAt = now;
@@ -2814,10 +3104,16 @@ function handleGrokEvent(session, event, deps) {
     case 'response.created':
       flushCalleeUtterance(session);
       session.responseActive = true;
+      session.holdResponseCancelled = false;
       break;
 
     case 'response.done': {
       session.responseActive = false;
+      // Voicemail message spoken after the AMD beep: hang up once it has played out.
+      if (session.voicemailLeaving && session.lastAgentAudioAt > session.voicemailNoteAt && !session.autoHangupPending) {
+        session.autoHangupPending = true;
+        session.autoHangupReason = 'voicemail left';
+      }
       if (session.pendingResponseCreate) {
         session.pendingResponseCreate = false;
         setTimeout(() => sendGrok(session, { type: 'response.create' }), 50);
@@ -3036,6 +3332,10 @@ async function hangupTwilioCall(callSid) {
 }
 
 function cleanupSession(session, { hangupTwilio } = { hangupTwilio: false }) {
+  if (session.holdStartedAt) endHoldEpisode(session, 'call ended');
+  clearTimeout(session.holdEndTimer);
+  clearTimeout(session.holdCapTimer);
+  clearTimeout(session.voicemailHangupTimer);
   persistCall(session);
   clearBargeInTimer(session);
   clearSoftContinue(session);
@@ -3199,6 +3499,10 @@ function handleModelToolCall(session, name, argsRaw, toolCallId) {
   }
   if (name === 'set_voice') {
     handleSetVoiceTool(session, argsRaw, toolCallId);
+    return;
+  }
+  if (name === 'report_outcome') {
+    handleReportOutcome(session, argsRaw, toolCallId);
     return;
   }
   if (name === 'transfer_to_owner') {
@@ -3791,6 +4095,10 @@ app.get('/health', (_req, res) => {
     voiceSwitch: defaultProvider.capabilities.midCallVoiceSwitch,
     voices: defaultProvider.voices(),
     questionWebhook: questionWebhook.enabled,
+    amd: ENABLE_AMD,
+    outcomeExtraction: ENABLE_OUTCOME_EXTRACTION,
+    maxCallMinutes: MAX_CALL_MINUTES,
+    maxHoldMinutes: MAX_HOLD_MINUTES,
     questionTimeoutMs: ASK_TIMEOUT_MS,
     styles: Object.keys(STYLE_PROFILES),
     contactConfigured: Boolean(getContact().fullName || getContact().mobile),
@@ -3878,13 +4186,62 @@ app.all('/twiml-connect', (req, res) => {
   }
 });
 
+/** Twilio calls.create params for async answering machine detection (empty when ENABLE_AMD=0). */
+function amdCreateParams() {
+  if (!ENABLE_AMD) return {};
+  return {
+    machineDetection: 'DetectMessageEnd',
+    asyncAmd: 'true',
+    asyncAmdStatusCallback: `https://${PUBLIC_HOST}/twilio/amd`,
+    asyncAmdStatusCallbackMethod: 'POST',
+  };
+}
+
+const ON_VOICEMAIL_VALUES = ['leave_message', 'hangup'];
+const VOICEMAIL_MESSAGE_MAX_CHARS = 1000;
+
+/** Validate on_voicemail, voicemail_message, max_call_minutes, max_hold_minutes (all optional). */
+function validateCallOptions(body) {
+  const b = body || {};
+  let onVoicemail = 'leave_message';
+  if (b.on_voicemail !== undefined && b.on_voicemail !== null) {
+    if (typeof b.on_voicemail !== 'string' || !ON_VOICEMAIL_VALUES.includes(b.on_voicemail)) {
+      return { ok: false, error: `on_voicemail must be one of ${ON_VOICEMAIL_VALUES.join(', ')}` };
+    }
+    onVoicemail = b.on_voicemail;
+  }
+  let voicemailMessage = '';
+  if (b.voicemail_message !== undefined && b.voicemail_message !== null) {
+    if (typeof b.voicemail_message !== 'string') return { ok: false, error: 'voicemail_message must be a string' };
+    if (b.voicemail_message.length > VOICEMAIL_MESSAGE_MAX_CHARS) {
+      return { ok: false, error: `voicemail_message must be at most ${VOICEMAIL_MESSAGE_MAX_CHARS} characters` };
+    }
+    voicemailMessage = b.voicemail_message.trim();
+  }
+  const minutes = (name, fallback) => {
+    const v = b[name];
+    if (v === undefined || v === null) return { ok: true, value: fallback };
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > MAX_CALL_MINUTES_LIMIT) {
+      return { ok: false, error: `${name} must be a number greater than 0 and at most ${MAX_CALL_MINUTES_LIMIT}` };
+    }
+    return { ok: true, value: v };
+  };
+  const call = minutes('max_call_minutes', MAX_CALL_MINUTES);
+  if (!call.ok) return call;
+  const hold = minutes('max_hold_minutes', MAX_HOLD_MINUTES);
+  if (!hold.ok) return hold;
+  return { ok: true, onVoicemail, voicemailMessage, maxCallMinutes: call.value, maxHoldMinutes: hold.value };
+}
+
 app.post('/call', requireBridgeAuth, async (req, res) => {
   let tempId = null;
   try {
     const body = req.body || {};
     const { to, context, voice, softContinue, openerOnConnect } = body;
     const apiMode = body.instructions != null || body.greeting != null;
-    const goal = body.instructions || body.goal;
+    const tf = validateTaskFacts(body.task, body.facts);
+    if (!tf.ok) return res.status(400).json({ error: tf.error });
+    const goal = body.instructions || body.goal || tf.task;
     const style = apiMode ? 'agent' : body.style || 'agent';
     const greeting = body.greeting != null ? String(body.greeting).trim() : '';
     if (!to || !goal) {
@@ -3896,6 +4253,8 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
     if (body.callee_is_owner !== undefined && typeof body.callee_is_owner !== 'boolean') {
       return res.status(400).json({ error: 'callee_is_owner must be a boolean when provided' });
     }
+    const callOpts = validateCallOptions(body);
+    if (!callOpts.ok) return res.status(400).json({ error: callOpts.error });
     if (!isE164(to)) {
       return res.status(400).json({ error: 'to must be an E.164 number' });
     }
@@ -3942,8 +4301,15 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       provider: providerId,
       model: modelPick.model,
       calleeIsOwner,
+      // When instructions are given, task is rendered separately; when only task is given it is the goal.
+      task: goal === tf.task ? '' : tf.task,
+      facts: tf.facts,
+      allowHandoff: body.allow_handoff === false ? false : undefined,
+      onVoicemail: callOpts.onVoicemail,
+      voicemailMessage: callOpts.voicemailMessage,
+      maxCallMinutes: callOpts.maxCallMinutes,
+      maxHoldMinutes: callOpts.maxHoldMinutes,
     });
-    if (body.allow_handoff === false) session.allowHandoff = false;
     pendingByCallSid.set(tempId, session);
     
     // Use TwiML URL endpoint so we can generate HMAC after CallSid is assigned
@@ -3959,6 +4325,8 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
       record: ENABLE_RECORDING,
       recordingChannels: ENABLE_RECORDING ? 'dual' : undefined,
+      timeLimit: Math.round(callOpts.maxCallMinutes * 60),
+      ...amdCreateParams(),
     });
     
     // Update session with real CallSid
@@ -3983,6 +4351,12 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       provider: providerId,
       model: modelPick.model,
       calleeIsOwner,
+      task: tf.task || undefined,
+      facts: tf.facts || undefined,
+      on_voicemail: callOpts.onVoicemail,
+      max_call_minutes: callOpts.maxCallMinutes,
+      max_hold_minutes: callOpts.maxHoldMinutes,
+      amd: ENABLE_AMD,
     });
     persistCall(session);
     res.json({
@@ -3999,6 +4373,10 @@ app.post('/call', requireBridgeAuth, async (req, res) => {
       voice: resolvedVoice,
       voiceLabel: providerVoiceLabel(providerId, resolvedVoice),
       calleeIsOwner,
+      onVoicemail: callOpts.onVoicemail,
+      maxCallMinutes: callOpts.maxCallMinutes,
+      maxHoldMinutes: callOpts.maxHoldMinutes,
+      amd: ENABLE_AMD,
       hangupRequested: false,
     });
   } catch (err) {
@@ -4252,6 +4630,10 @@ function persistCall(session) {
     from: session.from || '',
     calleeIsOwner: Boolean(session.calleeIsOwner),
     hangup_requested: Boolean(session.hangupRequested),
+    answeredBy: session.answeredBy || null,
+    holdSeconds: holdSecondsTotal(session),
+    holdStartedAt: session.holdStartedAt ? new Date(session.holdStartedAt).toISOString() : null,
+    holdEvents: session.holdEvents || 0,
     transcript: (session.transcript || [])
       .map((l) => ({
         type: 'utterance',
@@ -4415,6 +4797,7 @@ app.post('/twilio/status', (req, res) => {
     if (live) persistCall(live);
     else writeRecord(rec);
   }
+  if (rec && TERMINAL_STATUSES.has(status)) scheduleOutcome(callSid, status);
   if (rec) emitStatus(callSid, status);
   console.log(`[status] callSid=${callSid} status=${status}`);
   res.status(204).end();
@@ -4444,7 +4827,7 @@ app.get('/calls', requireBridgeAuth, async (req, res) => {
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
       .slice(0, limit)
       .map((r) => {
-        const { transcript, instructions, ...rest } = publicRecord(r);
+        const { transcript, instructions, task, facts, ...rest } = publicRecord(r);
         return { ...rest, transcript_lines: (transcript || []).length };
       });
     res.json({ calls: recs });
@@ -4549,7 +4932,10 @@ function emitEvent(callSid, ev) {
   rec.events.push(ev);
   const subs = sseSubscribers.get(callSid);
   if (subs) for (const res of subs) sseWrite(res, ev);
-  if (ev.type === 'status' && ev.status === 'ended' && subs) {
+  const closeNow =
+    (ev.type === 'status' && ev.status === 'ended' && !outcomePending.has(callSid)) ||
+    (ev.type === 'outcome' && rec.stream_status === 'ended');
+  if (closeNow && subs) {
     for (const res of subs) {
       try {
         res.end();
@@ -4629,6 +5015,8 @@ function addPrivate(session, entry) {
 function endLiveFeatures(session) {
   flushCalleeUtterance(session);
   failPendingQuestions(session);
+  if (session.holdStartedAt) endHoldEpisode(session, 'call ended');
+  scheduleOutcome(session.callSid, '');
   emitStatus(session.callSid, 'completed');
 }
 
@@ -4665,6 +5053,18 @@ function resolveQuestion(qid, answerText, timedOut) {
   const session = q.session;
   addPrivate(session, { type: 'answer', question_id: qid, text: answerText, timed_out: Boolean(timedOut) });
   if (!liveSession(session.callSid)) return true;
+  if (q.kind) {
+    // Raised by the bridge (not the agent's tool call): pass the answer on as a private note, stay silent.
+    sendGrok(session, {
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'system',
+        content: [{ type: 'input_text', text: `PRIVATE NOTE from ${OPERATOR_LABEL} (internal; never read aloud): ${answerText}` }],
+      },
+    });
+    return true;
+  }
   if (q.gen !== session.grokGen) {
     // The model connection was resumed since the question; the old tool call id no longer exists.
     sendGrok(session, {
@@ -4714,6 +5114,223 @@ function handleAskAssistant(session, argsRaw, toolCallId) {
   scheduleQuestionFiller(qid);
 }
 
+/**
+ * A question from the bridge itself (not ask_assistant), e.g. the hold cap. Same SSE `question` event and
+ * question webhook as ask_assistant; /answer passes the reply to the agent as a private note. No timeout.
+ */
+function raiseOperatorQuestion(session, text, kind) {
+  const qid = `q_${crypto.randomBytes(6).toString('hex')}`;
+  const q = { session, callSid: session.callSid, toolCallId: null, gen: session.grokGen, question: text, done: false, timer: null, kind };
+  pendingQuestions.set(qid, q);
+  addPrivate(session, { type: 'question', question_id: qid, text, kind });
+  emitEvent(session.callSid, { type: 'question', question_id: qid, text, kind, ts: new Date().toISOString() });
+  notifyQuestionWebhook(session, qid, text);
+  return qid;
+}
+
+// ─── Outcome: report_outcome tool, Twilio status, post-call extraction ───
+/** Calls whose outcome is still being worked out (SSE stays open until the outcome event). */
+const outcomePending = new Set();
+const OUTCOME_SETTLE_MS = 1500;
+const NOT_CONNECTED_OUTCOMES = { 'no-answer': 'no_answer', busy: 'no_answer', canceled: 'no_answer', failed: 'failed' };
+
+/**
+ * Store an outcome on the session + record and emit the SSE `outcome` event.
+ * An agent report always wins; status/extracted/missing outcomes only fill a gap.
+ */
+function setOutcome(callSid, outcome, { force = false } = {}) {
+  const rec = callRecord(callSid);
+  const live = sessionsByCallSid.get(callSid);
+  const existing = (live && live.outcome) || (rec && rec.outcome);
+  const keep = existing && !force && (existing.source === 'agent' || (outcome.source !== 'agent' && existing.outcome));
+  if (keep) {
+    outcomePending.delete(callSid);
+    return existing;
+  }
+  const o = { ...outcome, at: new Date().toISOString() };
+  if (live) live.outcome = o;
+  if (rec) {
+    rec.outcome = o;
+    outcomePending.delete(callSid);
+    emitEvent(callSid, { type: 'outcome', outcome: o, ts: o.at });
+    writeRecord(rec);
+  }
+  return o;
+}
+
+function handleReportOutcome(session, argsRaw, toolCallId) {
+  const norm = outcomeLib.normalizeOutcome(argsRaw);
+  if (!norm.ok) {
+    completePressDigitsTool(session, toolCallId, { ok: false, error: silentToolError(`Not recorded: ${norm.error}. Call report_outcome again with valid arguments.`) });
+    requestResponse(session);
+    return;
+  }
+  const o = { ...norm.outcome, source: 'agent' };
+  if (session.answeredBy) o.answeredBy = session.answeredBy;
+  setOutcome(session.callSid, o, { force: true });
+  console.log(`[outcome] agent reported ${o.outcome} callSid=${session.callSid}`);
+  completePressDigitsTool(session, toolCallId, { ok: true, note: 'Recorded. Now say a short thanks and goodbye. Do not mention this.' });
+  requestResponse(session);
+}
+
+/** Text-model endpoint + key + model for the call's provider (falls back to the other configured one). */
+function outcomeExtractor(providerId) {
+  const order = providerId === 'openai' ? ['openai', 'xai'] : ['xai', 'openai'];
+  for (const id of order) {
+    const p = providerRegistry.providers[id];
+    if (p && p.apiKey) return { provider: id, apiKey: p.apiKey, model: id === 'openai' ? OUTCOME_MODEL_OPENAI : OUTCOME_MODEL_XAI };
+  }
+  return null;
+}
+
+/**
+ * Called when a call ends (Twilio terminal status, or the media stream closing). Idempotent.
+ * Never connected -> status outcome. Otherwise, without an agent report, extract from the transcript.
+ */
+function scheduleOutcome(callSid, twilioStatus) {
+  const rec = callRecord(callSid);
+  if (!rec) return;
+  const live = sessionsByCallSid.get(callSid);
+  if ((live && live.outcome) || rec.outcome) return;
+  const notConnected = NOT_CONNECTED_OUTCOMES[twilioStatus];
+  if (notConnected) {
+    setOutcome(callSid, outcomeLib.blankOutcome(notConnected, { source: 'status', status: twilioStatus }));
+    return;
+  }
+  if (outcomePending.has(callSid)) return;
+  outcomePending.add(callSid);
+  const t = setTimeout(() => {
+    finalizeOutcome(callSid).catch((err) => {
+      setOutcome(callSid, outcomeLib.blankOutcome(null, { source: 'missing', error: String((err && err.message) || err).slice(0, 200) }));
+    });
+  }, OUTCOME_SETTLE_MS);
+  if (typeof t.unref === 'function') t.unref();
+}
+
+async function finalizeOutcome(callSid) {
+  const rec = callRecord(callSid);
+  if (!rec) {
+    outcomePending.delete(callSid);
+    return null;
+  }
+  const live = sessionsByCallSid.get(callSid);
+  if ((live && live.outcome) || rec.outcome) {
+    outcomePending.delete(callSid);
+    return rec.outcome;
+  }
+  const notConnected = NOT_CONNECTED_OUTCOMES[rec.status];
+  if (notConnected) return setOutcome(callSid, outcomeLib.blankOutcome(notConnected, { source: 'status', status: rec.status }));
+  const lines = (rec.transcript || []).filter((l) => l && l.type === 'utterance' && l.text);
+  if (!lines.length) {
+    const answered = Boolean(rec.answered_at) || Boolean(live && live.everConnected);
+    if (!answered) return setOutcome(callSid, outcomeLib.blankOutcome('no_answer', { source: 'status', status: rec.status || '' }));
+    return setOutcome(callSid, outcomeLib.blankOutcome(null, { source: 'missing', error: 'empty transcript' }));
+  }
+  if (!ENABLE_OUTCOME_EXTRACTION) {
+    return setOutcome(callSid, outcomeLib.blankOutcome(null, { source: 'missing', error: 'outcome extraction disabled' }));
+  }
+  const ex = outcomeExtractor(rec.provider || (live && live.provider));
+  if (!ex) return setOutcome(callSid, outcomeLib.blankOutcome(null, { source: 'missing', error: 'no provider API key for extraction' }));
+  try {
+    const o = await outcomeLib.extractOutcome({
+      ...ex,
+      transcript: lines,
+      task: [rec.instructions, rec.task].filter(Boolean).join('\n'),
+      fetchImpl: (...a) => globalThis.fetch(...a),
+      timeoutMs: OUTCOME_TIMEOUT_MS,
+    });
+    console.log(`[outcome] extracted ${o.outcome} provider=${ex.provider} callSid=${callSid}`);
+    const extra = rec.answeredBy ? { answeredBy: rec.answeredBy } : {};
+    return setOutcome(callSid, { ...o, ...extra, source: 'extracted', model: ex.model });
+  } catch (err) {
+    const msg = maskPhoneNumbersInText(String((err && err.message) || err)).slice(0, 200);
+    console.warn(`[outcome] extraction failed callSid=${callSid}: ${msg}`);
+    return setOutcome(callSid, outcomeLib.blankOutcome(null, { source: 'missing', error: msg }));
+  }
+}
+
+// ─── Answering machine detection (async AMD callback) ───
+const MACHINE_END_RESULTS = new Set(['machine_end_beep', 'machine_end_silence', 'machine_end_other']);
+
+function hangupForAmd(session, callSid) {
+  if (session) {
+    session.hangupApproved = true;
+    cleanupSession(session, { hangupTwilio: true });
+    sessionsByCallSid.delete(callSid);
+    pendingByCallSid.delete(callSid);
+  } else {
+    hangupTwilioCall(callSid).catch(() => {});
+  }
+}
+
+function sendPrivateSystemNote(session, text) {
+  sendGrok(session, {
+    type: 'conversation.item.create',
+    item: { type: 'message', role: 'system', content: [{ type: 'input_text', text }] },
+  });
+}
+
+/** Apply an AMD result to a call. Exported for tests. */
+function applyAmdResult(callSid, answeredBy) {
+  const result = String(answeredBy || '').trim().toLowerCase();
+  const session = sessionsByCallSid.get(callSid) || pendingByCallSid.get(callSid) || null;
+  if (session) session.answeredBy = result;
+  const rec = upsertRecord(callSid, { answeredBy: result });
+  if (!rec) return { ok: false };
+  emitEvent(callSid, { type: 'status', status: 'amd', answeredBy: result, ts: new Date().toISOString() });
+  console.log(`[amd] ${result || '(empty)'} callSid=${callSid}`);
+  let action = 'none';
+  if (result === 'fax') {
+    setOutcome(callSid, outcomeLib.blankOutcome('failed', { source: 'status', answeredBy: result, summary: 'A fax machine answered.' }));
+    hangupForAmd(session, callSid);
+    action = 'hangup';
+  } else if (MACHINE_END_RESULTS.has(result)) {
+    const mode = (session && session.onVoicemail) || 'leave_message';
+    const live = session && liveSession(callSid);
+    if (mode === 'hangup' || !live) {
+      setOutcome(callSid, outcomeLib.blankOutcome('voicemail', { source: 'status', answeredBy: result, summary: 'Reached voicemail; hung up without leaving a message.' }));
+      hangupForAmd(session, callSid);
+      action = 'hangup';
+    } else {
+      const msg = session.voicemailMessage
+        ? `Say exactly this message, word for word: "${session.voicemailMessage}"`
+        : `Leave one short message: who you are (${AGENT_INTRO}), who you represent, why you are calling, and the callback number only if your task gives one. No sensitive details.`;
+      if (session.agentSpeaking || session.responseActive) cancelGrokResponse(session, 'voicemail beep');
+      session.pendingResponseCreate = false;
+      session.voicemailLeaving = true;
+      session.voicemailNoteAt = Date.now();
+      sendPrivateSystemNote(
+        session,
+        `PRIVATE NOTE (internal; never read aloud): You reached voicemail and the greeting has finished. Leave your message now, once. ${msg} Then include [[HANGUP_REQUESTED]]. Do not wait for anyone to answer.`
+      );
+      setTimeout(() => sendGrok(session, { type: 'response.create' }), 80);
+      // Backstop: hang up even if the message never finishes playing.
+      session.voicemailHangupTimer = setTimeout(() => autoHangupNow(session, 'voicemail fallback'), 60000);
+      if (typeof session.voicemailHangupTimer.unref === 'function') session.voicemailHangupTimer.unref();
+      setOutcome(callSid, outcomeLib.blankOutcome('voicemail', { source: 'status', answeredBy: result, summary: 'Reached voicemail; left a message.' }));
+      action = 'leave_message';
+    }
+  } else if (result === 'machine_start' && session && liveSession(callSid)) {
+    sendPrivateSystemNote(session, 'PRIVATE NOTE (internal; never read aloud): An answering machine picked up. Stay silent until the greeting ends; you will be told when to leave a message.');
+    action = 'wait';
+  }
+  if (session) persistCall(session);
+  else writeRecord(rec);
+  return { ok: true, action };
+}
+
+/** Twilio async AMD callback (AsyncAmdStatusCallback on outbound calls). */
+app.post('/twilio/amd', (req, res) => {
+  if (!validateTwilioWebhook(req)) {
+    console.error('[amd] rejected: bad or missing X-Twilio-Signature');
+    return res.status(403).end();
+  }
+  const callSid = String(req.body.CallSid || '');
+  if (!CALL_SID_RE.test(callSid)) return res.status(400).end();
+  applyAmdResult(callSid, req.body.AnsweredBy);
+  res.status(204).end();
+});
+
 app.get('/calls/:id/stream', requireBridgeAuth, (req, res) => {
   const id = String(req.params.id || '');
   const rec = callRecord(id);
@@ -4727,7 +5344,7 @@ app.get('/calls/:id/stream', requireBridgeAuth, (req, res) => {
   res.flushHeaders();
   res.write(': connected\n\n');
   for (const ev of rec.events || []) sseWrite(res, ev);
-  if (rec.stream_status === 'ended') return res.end();
+  if (rec.stream_status === 'ended' && !outcomePending.has(id)) return res.end();
   let subs = sseSubscribers.get(id);
   if (!subs) sseSubscribers.set(id, (subs = new Set()));
   subs.add(res);
@@ -5486,6 +6103,24 @@ module.exports = {
   handleModelToolCall,
   upsertRecord,
   callRecord,
+  buildBusinessCallRules,
+  renderTaskFacts,
+  validateTaskFacts,
+  validateCallOptions,
+  amdCreateParams,
+  applyAmdResult,
+  scheduleOutcome,
+  finalizeOutcome,
+  setOutcome,
+  maybeEnterHoldMode,
+  noteHoldContextFromCallee,
+  endHoldEpisode,
+  holdSecondsTotal,
+  persistCall,
+  REPORT_OUTCOME_TOOL,
+  ENABLE_AMD,
+  MAX_CALL_MINUTES,
+  MAX_HOLD_MINUTES,
 };
 
 // Test seams stay off unless the shell had NODE_ENV=test before this module

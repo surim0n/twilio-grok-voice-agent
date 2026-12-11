@@ -80,9 +80,14 @@ curl -s -X POST $B/call -H "$T" -H 'Content-Type: application/json' -d '{
 curl -sN $B/calls/CA…/stream -H "$T"  # live lines, questions, status
 curl -s -X POST $B/calls/CA…/say -H "$T" -H 'Content-Type: application/json' -d '{"note":"7:30 is also fine"}'
 curl -s -X POST $B/calls/CA…/answer -H "$T" -H 'Content-Type: application/json' -d '{"question_id":"q_…","answer":"Yes, up to $150"}'
-curl -s $B/calls/CA… -H "$T"          # status + full transcript
+curl -s $B/calls/CA… -H "$T"          # status, outcome, full transcript
 curl -s -X POST $B/calls/CA…/end -H "$T"
 ```
+
+Business calls: add `"task"` and `"facts": {"share": [...], "ask_first": [...]}` so the agent knows what it may say,
+`"on_voicemail"` / `"voicemail_message"` for voicemail, and `"max_call_minutes"` / `"max_hold_minutes"` for long queues.
+After the call `outcome` holds the result (`done`, `partial`, `failed`, `voicemail`, `no_answer`, `needs_owner`) with reference
+numbers, names, dates and next steps, reported by the agent or extracted from the transcript.
 
 Full reference: [docs/API.md](docs/API.md). To wire an LLM agent to it, give it [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md).
 [`examples/live-test.sh`](examples/live-test.sh) runs a full test call (stream, note, auto-answer).
@@ -111,6 +116,9 @@ The essentials:
 | `DATA_DIR` | no | `/data` (mount a volume here) |
 | `OWNER_PHONE` | no | `+14165550123`, enables handoffs to your phone and marks calls to/from it as owner calls |
 | `INBOUND_CALLS` | no | `0` to reject inbound calls (not billed) |
+| `ENABLE_AMD` | no | `1` (default) voicemail detection on outbound calls (Twilio bills it per call); `0` off |
+| `MAX_CALL_MINUTES` / `MAX_HOLD_MINUTES` | no | `60` / `30` (defaults): call length cap and hold time before you are asked |
+| `ENABLE_OUTCOME_EXTRACTION` | no | `1` (default): fill `outcome` from the transcript when the agent didn't report one |
 
 Every other knob (voice activity, barge-in, inbound prompts, timeouts, recording, the security model) is in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md).

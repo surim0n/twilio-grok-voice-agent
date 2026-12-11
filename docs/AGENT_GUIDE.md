@@ -6,6 +6,7 @@ agent's secret store, never in chat or logs.
 ## Tools you have
 
 - `POST BASE/call` with `{"to": "+E164", "instructions": "<the task, with every fact the voice agent may need>", "greeting": "<one short opening sentence>"}` → returns `call_id`. Optional `"provider": "openai"` (or `"xai"`, the usual default) picks the voice API, and `"model": "mini"` the cheaper OpenAI model; on OpenAI calls the voice can't be changed once the agent has spoken.
+- Optional on `/call`: `"task"` (the job in one paragraph) and `"facts": {"share": [...], "ask_first": [...]}`, `"on_voicemail": "leave_message" | "hangup"`, `"voicemail_message"`, `"max_call_minutes"` (default 60), `"max_hold_minutes"` (default 30).
 - `GET BASE/calls/{call_id}/stream` (SSE) to follow the call live.
 - `POST BASE/calls/{call_id}/say` with `{"note": "..."}` to steer privately. Prefix `URGENT:` only to interrupt.
 - `POST BASE/calls/{call_id}/answer` with `{"question_id": "...", "answer": "..."}` when a `question` event arrives. You have 90 seconds (`QUESTION_TIMEOUT_MS`). If `QUESTION_WEBHOOK_URL` is set the question is also POSTed to you.
@@ -32,4 +33,21 @@ All requests send `Authorization: Bearer <token>`.
   It can only press keys the menu announced, or, when asked to enter a number, digits you gave it. So put account, policy,
   member and phone numbers it may need (and the date of birth format, if relevant) in `instructions`, or answer its
   `ask_assistant` question with the exact digits. A `dtmf` event appears on the stream for every press.
-- After the call, read the transcript and report to your user: what happened, what was agreed, follow-ups.
+- **Task and facts.** Put the job in `task`, and split personal details into `facts.share` (things the voice agent may say,
+  e.g. a member number) and `facts.ask_first` (things it must ask you about before saying, e.g. date of birth, address).
+  Anything not listed also comes to you as a `question`. Never put card numbers or PINs in either list; the agent asks for a
+  payment link or invoice instead.
+- **Business calls.** On outbound calls the agent gets straight to the point, asks one thing at a time, reads numbers back
+  digit by digit, confirms every reference number, name and date, never agrees to prices, cancellations or renewals unless
+  the task allows it (otherwise it asks you), and recaps before hanging up.
+- **Voicemail.** Answering machine detection is on by default: when the greeting ends the agent leaves your
+  `voicemail_message` (or a short default) once and hangs up; `"on_voicemail": "hangup"` hangs up without a message. Watch for
+  `{"status":"amd"}` on the stream.
+- **Hold.** On long queues the agent waits silently. You get `hold_started` / `hold_ended` events, and after
+  `max_hold_minutes` a `hold_cap_reached` event plus a `question` ("On hold for N min, still waiting…"). It keeps waiting
+  until `max_call_minutes`; `POST /calls/{id}/end` to give up, or `/answer` it with a note for the agent.
+- **Outcome.** The agent calls `report_outcome` before hanging up. Read `outcome` from `GET /calls/{call_id}` (or the `outcome`
+  stream event, which comes right after `ended`): `outcome` (`done`, `partial`, `failed`, `voicemail`, `no_answer`,
+  `needs_owner`), `summary`, `reference_numbers`, `names`, `dates`, `next_steps`, `commitments_made`, `callback_info`, and
+  `source` (`agent`, `status`, `extracted` from the transcript, or `missing`). Use it, plus the transcript, to report to your
+  user: what happened, what was agreed, follow-ups.

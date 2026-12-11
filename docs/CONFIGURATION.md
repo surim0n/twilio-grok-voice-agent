@@ -86,6 +86,7 @@ Body JSON:
 - `model` (optional) — `"mini"` (openai: `OPENAI_REALTIME_MINI_MODEL`) or an explicit model id
 - `softContinue` (optional bool)
 - `callee_is_owner` (optional boolean) — `true` marks the person being called as the owner (see `OWNER_PHONE`). Automatic when `to` equals `OWNER_PHONE`. Any other JSON type is 400.
+- `task`, `facts`, `on_voicemail`, `voicemail_message`, `max_call_minutes`, `max_hold_minutes` (optional) — task/facts sheet, voicemail handling and call/hold caps. See [API.md](API.md#post-call-options).
 - `openerOnConnect` (optional boolean) — omit to follow `DISABLE_OPENER_ON_CONNECT` (default: greet once). `false` skips that greeting. `true` forces it even when `DISABLE_OPENER_ON_CONNECT` is exactly `1`. Any other JSON type, including `"false"`, `0`, and `null`, is 400.
 
 Outbound calls greet once the model has accepted `audio/pcmu` output. The first `session.updated` clears the wait whether or not it reports `audio/pcmu`. The greeting is one `response.create`, and only when that same ack reports output format `audio/pcmu`. An `error` event, or a thrown send of the first `session.update`, clears the wait. The greeting is skipped when the callee is already speaking or already has a transcript line. `DISABLE_OPENER_ON_CONNECT` set to exactly `1` disables the default. Other values, including unset, `0`, and `false`, leave it on.
@@ -369,6 +370,13 @@ MIT — see LICENSE.
 | `OWNER_PHONE` | | E.164 number for handoffs. Enables the agent's `transfer_to_owner` tool and `POST /calls/{id}/transfer`. Also identifies the owner on calls: an outbound call to it, or an inbound call from it (formatting ignored), is an owner call (`calleeIsOwner`), where the agent talks to the owner as its boss, never offers to pass messages along, opens with "Hey <first name>, it's <intro>" unless a greeting is given, and has no handoff. Empty = no handoffs and no owner detection. |
 | `HANDOFF_RING_SECONDS` | `25` | How long `OWNER_PHONE` rings before the AI comes back and offers to take a message. |
 | `INBOUND_CALLS` | `1` | `0` rejects inbound calls with a busy signal (Twilio does not bill rejected calls). |
+| `ENABLE_AMD` | `1` | Twilio answering machine detection on outbound calls (`MachineDetection=DetectMessageEnd`, `AsyncAmd=true`, result POSTed to `/twilio/amd`). Exactly `0` disables it. Billed by Twilio per call; the machine result takes a few seconds. No extra Media Stream is used, so `<Connect><Stream>` is unaffected. Inbound calls never use AMD. |
+| `MAX_CALL_MINUTES` | `60` | Default call length cap (minutes, at most 240), sent to Twilio as `timeLimit`. `POST /call` `max_call_minutes` overrides it. |
+| `MAX_HOLD_MINUTES` | `30` | Minutes on one hold before the bridge emits `hold_cap_reached` and a `question` asking whether to keep waiting (it keeps waiting by default). `POST /call` `max_hold_minutes` overrides it. |
+| `ENABLE_OUTCOME_EXTRACTION` | `1` | When a call ends without the agent's `report_outcome`, read the transcript with the provider's text model to fill `outcome` (`source:"extracted"`). Exactly `0` disables it (`outcome` is then `source:"missing"`). |
+| `OUTCOME_MODEL_XAI` | `grok-3-mini` | xAI chat model for outcome extraction (`https://api.x.ai/v1/chat/completions`, uses `XAI_API_KEY`). |
+| `OUTCOME_MODEL_OPENAI` | `gpt-4.1-mini` | OpenAI chat model for outcome extraction on openai calls (uses `OPENAI_API_KEY`). Falls back to the other provider if the call's provider has no key. |
+| `OUTCOME_TIMEOUT_MS` | `20000` | Timeout for one extraction request. On timeout or error the outcome is `source:"missing"` with `error`. |
 | `CALLEE_SETTLE_MS` | `350` | A callee line is emitted on the stream once it has been stable this long (or as soon as the agent starts replying). |
 
 Recommended for person-to-person calls: `VAD_SILENCE_MS=500` and `AUTO_HANGUP=1` (see the table above for both).

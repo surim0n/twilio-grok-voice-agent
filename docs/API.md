@@ -5,7 +5,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 
 | Method and path | Body | Returns |
 | --- | --- | --- |
-| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?, callee_is_owner?}`; `to` in E.164; `callee_is_owner:true` marks the callee as the owner (automatic when `to` is `OWNER_PHONE`; any non-boolean is 400); `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, calleeIsOwner, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
+| `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?, callee_is_owner?, task?, facts?, on_voicemail?, voicemail_message?, max_call_minutes?, max_hold_minutes?}` (see [POST /call options](#post-call-options)); `to` in E.164; `callee_is_owner:true` marks the callee as the owner (automatic when `to` is `OWNER_PHONE`; any non-boolean is 400); `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, calleeIsOwner, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
 | `GET /calls/{call_id}` | | Call record (below) |
 | `GET /calls?limit=20` | | Recent calls, newest first, without transcripts |
 | `POST /calls/{call_id}/end` | | `{ok, call_id}`; hangs up |
@@ -17,6 +17,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 | `GET /health` | | Public status, no secrets (below) |
 | `POST /twilio/voice` | Twilio webhook | TwiML; set as the number's Voice URL (inbound calls) |
 | `POST /twilio/status` | Twilio webhook | 204; status callback |
+| `POST /twilio/amd` | Twilio webhook | 204; async answering machine detection result (`AsyncAmdStatusCallback`, set automatically on outbound calls). Signed like the other Twilio webhooks (403 otherwise) |
 | `POST /twilio/whisper`, `POST /twilio/handoff-result` | Twilio webhooks | Used during a handoff |
 
 Upstream routes still work: `/steer`, `/voice`, `/transcript`, `/hangup` (see [CONFIGURATION.md](CONFIGURATION.md)).
@@ -37,7 +38,61 @@ Provider fields:
 }
 ```
 
-`configured` means the API key is set; keys are never shown.
+`configured` means the API key is set; keys are never shown. `/health` also reports `amd`, `outcomeExtraction`,
+`maxCallMinutes` and `maxHoldMinutes` (the defaults from the environment).
+
+## POST /call options
+
+All optional; existing callers behave as before.
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `task` | string, max 4000 chars | | The job, rendered into the prompt under `## Your task`. Without `instructions`, `task` is used as the instructions. |
+| `facts` | `{share?: string[], ask_first?: string[]}` (max 50 items, 500 chars each; no other keys) | | Rendered under `## Facts`: `share` items the agent may say; `ask_first` items it must clear through `ask_assistant` before saying. Anything not listed also goes through `ask_assistant`. Stored on the record, left out of `GET /calls`. |
+| `on_voicemail` | `"leave_message"` or `"hangup"` | `leave_message` | What to do when answering machine detection hears the end of a voicemail greeting (see below). |
+| `voicemail_message` | string, max 1000 chars | | Message to leave, said word for word. Without it the agent leaves a short one: who it is, who it represents, why, and a callback number only if the task gives one. |
+| `max_call_minutes` | number, > 0 and ≤ 240 | `MAX_CALL_MINUTES` (60) | Hard call length; sent to Twilio as `timeLimit` (seconds). |
+| `max_hold_minutes` | number, > 0 and ≤ 240 | `MAX_HOLD_MINUTES` (30) | After this long on one hold the bridge asks you (below). |
+
+Anything else (wrong type, out of range, unknown `on_voicemail`, unknown `facts` key) is 400 before anything is dialled.
+The response adds `onVoicemail`, `maxCallMinutes`, `maxHoldMinutes` and `amd`.
+
+### Business-call rules
+
+Outbound `agent` and `support` calls carry a "Business calls" block in the prompt (both providers): one thing at a time,
+never agree to prices, bookings, cancellations, payments or renewals unless the task allows it or `ask_assistant` approves,
+never read a card number or PIN aloud, read numbers digit by digit and spell with the phone alphabet, repeat back every
+reference number, name, extension and date and wait for "yes", recap before hanging up, then `report_outcome`. When the
+callee is the owner the third-party parts are dropped. `restaurant-book` and `custom` calls keep their own prompts. Recording
+behaviour is unchanged (`ENABLE_RECORDING`).
+
+### Voicemail (answering machine detection)
+
+Outbound calls are created with `MachineDetection=DetectMessageEnd` and `AsyncAmd=true` unless `ENABLE_AMD=0`. The call and
+its `<Connect><Stream>` start as usual; Twilio analyses the audio in the background (no extra Media Stream is used, so the
+one-bidirectional-stream-per-call limit is not affected) and POSTs the result to `/twilio/amd`. `answeredBy` is stored on the
+record and emitted as `{"type":"status","status":"amd","answeredBy":"…"}`.
+
+| `answeredBy` | Action |
+| --- | --- |
+| `human`, `unknown` | Recorded only. |
+| `machine_start` | The agent is told to stay silent until the greeting ends. |
+| `machine_end_beep`, `machine_end_silence`, `machine_end_other` | `leave_message`: the agent leaves the message now, then the bridge hangs up once it has played (60 s backstop). `hangup`: the bridge hangs up. Outcome `voicemail` either way. |
+| `fax` | Hang up, outcome `failed`. |
+
+Twilio bills AMD per call, and the machine result takes a few seconds (the end-of-greeting result waits for the beep or
+silence). The transcript heuristics that keep the opener off voicemail greetings still apply when AMD is off or undecided.
+
+### Hold
+
+On agent-style calls the bridge now detects hold music (sustained steady audio, twice `HOLD_FRAMES`) when hold is plausible:
+before anyone has spoken, or after a menu, a queue message, or someone saying "please hold" / "let me transfer you". While the
+music plays the agent's audio is dropped, so it never talks into it; it speaks again as soon as a person does. The hold counts
+as over when a person greets the agent, or 15 s after the music stops (backdated to when it stopped).
+Events: `status` `hold_started`, `hold_ended` (with `holdSeconds`), and `hold_cap_reached` after `max_hold_minutes` on one
+hold, together with a `question` event (`kind:"hold_cap"`, also sent to the question webhook): "On hold for N min, still
+waiting; end with POST /calls/{id}/end". The call keeps waiting until you end it or `max_call_minutes` is reached. An
+`/answer` to that question is passed to the agent as a private note.
 
 ## Opener
 
@@ -70,6 +125,24 @@ deflects honestly ("I'm Robin, Alex's assistant, I'm calling on Alex's behalf", 
   "provider": "xai",
   "model": "grok-voice-latest",
   "calleeIsOwner": false,
+  "answeredBy": "human",
+  "holdSeconds": 312,
+  "holdStartedAt": null,
+  "holdEvents": 1,
+  "task": "…",
+  "facts": {"share": ["…"], "ask_first": ["…"]},
+  "outcome": {
+    "outcome": "done",
+    "summary": "Cancelled the membership effective end of month.",
+    "reference_numbers": ["CX-4821"],
+    "names": ["Jordan, member services"],
+    "dates": ["Last billing date: the 30th"],
+    "next_steps": ["Confirmation email within 24 hours"],
+    "commitments_made": [],
+    "callback_info": "Member services direct line, extension 2",
+    "source": "agent",
+    "at": "…"
+  },
   "transcript": [
     {"type": "utterance", "speaker": "agent", "text": "Hi there, this is Robin, Alex's assistant. …", "at": "…"},
     {"type": "utterance", "speaker": "callee", "text": "Sure, go ahead.", "at": "…"},
@@ -86,10 +159,26 @@ deflects honestly ("I'm Robin, Alex's assistant, I'm calling on Alex's behalf", 
 formatting ignored, or `callee_is_owner:true` on `POST /call`). The agent then talks to them as its boss and never offers to
 pass a message along to them; there is no handoff on those calls. `GET /calls` lists it too.
 
+`answeredBy` is Twilio's AMD result (null without AMD). `holdSeconds` is the total time on hold (including a hold in
+progress), `holdStartedAt` is set while on hold, `holdEvents` counts holds.
+
+`outcome` is how the call went. `outcome.outcome` is one of `done`, `partial`, `failed`, `voicemail`, `no_answer`,
+`needs_owner`, or null when unknown. `source` says where it came from:
+
+- `agent`: the voice agent called its `report_outcome` tool before hanging up (always wins).
+- `status`: from Twilio: `no_answer` for no-answer / busy / canceled, `failed` for failed; or from AMD (voicemail, fax).
+- `extracted`: the call ended without a report, so the bridge read the transcript with the call's provider text model
+  (`OUTCOME_MODEL_XAI` / `OUTCOME_MODEL_OPENAI`, JSON output, `OUTCOME_TIMEOUT_MS`). Includes `model`.
+- `missing`: extraction failed, was disabled (`ENABLE_OUTCOME_EXTRACTION=0`) or there was nothing to read; `error` says why.
+
+It is set a second or two after the call ends (longer when extracted). `GET /calls` includes the `outcome` object but not
+`task`, `facts` or `instructions`.
+
 ## Live stream (SSE)
 
 `GET /calls/{call_id}/stream` replays every event so far, then streams live. It sends a `: heartbeat` comment every 15 s and
-closes after `ended`. Each event has an `event:` name equal to its `type`, and JSON `data`:
+closes after `ended` (or, when the outcome is still being worked out, right after the `outcome` event that follows it).
+Each event has an `event:` name equal to its `type`, and JSON `data`:
 
 ```
 {"type":"status","status":"ringing","ts":"…"}
@@ -98,6 +187,12 @@ closes after `ended`. Each event has an `event:` name equal to its `type`, and J
 {"type":"utterance","speaker":"callee","text":"…","ts":"…"}
 {"type":"question","question_id":"q_…","text":"…","ts":"…"}
 {"type":"dtmf","digits":"2","source":"agent"|"operator","ts":"…"}
+{"type":"status","status":"amd","answeredBy":"machine_end_beep","ts":"…"}
+{"type":"status","status":"hold_started","holdEvents":1,"ts":"…"}
+{"type":"status","status":"hold_cap_reached","holdMinutes":30,"ts":"…"}
+{"type":"question","question_id":"q_…","text":"On hold for 30 min, still waiting; end with POST /calls/CA…/end","kind":"hold_cap","ts":"…"}
+{"type":"status","status":"hold_ended","holdSeconds":1834,"totalHoldSeconds":1834,"ts":"…"}
+{"type":"outcome","outcome":{"outcome":"done","summary":"…","source":"agent","at":"…"},"ts":"…"}
 {"type":"status","status":"ended","ts":"…"}
 ```
 

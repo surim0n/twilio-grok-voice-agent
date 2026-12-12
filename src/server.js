@@ -24,6 +24,7 @@ const twilio = require('twilio');
 const { buildQuestionPayload, createQuestionWebhook } = require('./question-webhook');
 const { createProviderRegistry, OPENAI_VOICES } = require('./providers');
 const outcomeLib = require('./outcome');
+const costLib = require('./costs');
 const { REPORT_OUTCOME_TOOL } = outcomeLib;
 
 const PORT = Number(process.env.PORT || 3000);
@@ -105,6 +106,22 @@ const LOG_TRANSCRIPTS = process.env.LOG_TRANSCRIPTS === '1';
 const ENABLE_AMD = String(process.env.ENABLE_AMD || '1').trim() !== '0';
 /** Post-call outcome extraction from the transcript when the agent did not call report_outcome. Exactly 0 disables. */
 const ENABLE_OUTCOME_EXTRACTION = String(process.env.ENABLE_OUTCOME_EXTRACTION || '1').trim() !== '0';
+/** Fetch Twilio's actual call price when a call ends. Default on; exactly 0 disables the fetch (Twilio cost is then estimated). */
+const COST_TRACKING = String(process.env.COST_TRACKING || '1').trim() !== '0';
+/** Twilio price fetch attempts at call end (1-5, default 2) and the delay between them (ms, default 3000, 0 allowed). */
+const TWILIO_PRICE_ATTEMPTS = Math.min(Math.floor(positiveNumber(process.env.TWILIO_PRICE_ATTEMPTS, 2)), 5);
+const TWILIO_PRICE_RETRY_MS = nonNegativeNumber(process.env.TWILIO_PRICE_RETRY_MS, 3000);
+/**
+ * Pricing: OPENAI_REALTIME_PRICING_JSON, XAI_VOICE_USD_PER_MIN, TWILIO_FALLBACK_OUTBOUND_USD_PER_MIN,
+ * TWILIO_FALLBACK_INBOUND_USD_PER_MIN and COST_LOG_TZ (CSV date column). Parsed in src/costs.js; bad values warn once.
+ */
+const PRICING = costLib.loadPricingConfig({
+  OPENAI_REALTIME_PRICING_JSON: process.env.OPENAI_REALTIME_PRICING_JSON,
+  XAI_VOICE_USD_PER_MIN: process.env.XAI_VOICE_USD_PER_MIN,
+  TWILIO_FALLBACK_OUTBOUND_USD_PER_MIN: process.env.TWILIO_FALLBACK_OUTBOUND_USD_PER_MIN,
+  TWILIO_FALLBACK_INBOUND_USD_PER_MIN: process.env.TWILIO_FALLBACK_INBOUND_USD_PER_MIN,
+  COST_LOG_TZ: process.env.COST_LOG_TZ,
+});
 const OUTCOME_MODEL_XAI = String(process.env.OUTCOME_MODEL_XAI || '').trim() || 'grok-3-mini';
 const OUTCOME_MODEL_OPENAI = String(process.env.OUTCOME_MODEL_OPENAI || '').trim() || 'gpt-4.1-mini';
 const OUTCOME_TIMEOUT_MS = positiveNumber(process.env.OUTCOME_TIMEOUT_MS, 20000);
@@ -127,6 +144,12 @@ const PROVIDER_MAX_RECONNECTS = 3;
 function positiveNumber(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function nonNegativeNumber(raw, fallback) {
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 /**
@@ -2943,6 +2966,8 @@ function openGrokSession(session) {
 
   grokWs.on('open', () => {
     console.log(`[${tag}] open callSid=${session.callSid}`);
+    if (!session.providerLiveSockets) session.providerLiveSockets = new Map();
+    session.providerLiveSockets.set(grokWs, Date.now());
     onGrokSocketOpen(session);
   });
 
@@ -2985,6 +3010,7 @@ function openGrokSession(session) {
 
   grokWs.on('close', (code, reason) => {
     console.log(`[${tag}] close callSid=${session.callSid} code=${code} reason=${reason}`);
+    noteProviderSocketClosed(session, grokWs);
     const unexpected = session.grokWs === grokWs;
     if (unexpected) {
       session.grokWs = null;
@@ -3356,6 +3382,9 @@ function handleGrokEvent(session, event, deps) {
     case 'response.done': {
       session.responseActive = false;
       const resp = event.response || {};
+      if (resp.usage && typeof resp.usage === 'object') {
+        session.usage = costLib.addOpenAIUsage(session.usage || costLib.emptyUsage(), resp.usage);
+      }
       if (resp.status === 'failed') {
         const why = classifyProviderError(session, (resp.status_details && resp.status_details.error) || {});
         console.warn(
@@ -4931,6 +4960,8 @@ function persistCall(session) {
     holdSeconds: holdSecondsTotal(session),
     holdStartedAt: session.holdStartedAt ? new Date(session.holdStartedAt).toISOString() : null,
     holdEvents: session.holdEvents || 0,
+    ...(session.usage ? { usage: { ...session.usage } } : {}),
+    ...(session.providerLiveSockets || session.providerSessionMs ? { provider_session_seconds: providerSessionSeconds(session) } : {}),
     transcript: (session.transcript || [])
       .map((l) => ({
         type: 'utterance',
@@ -4942,6 +4973,139 @@ function persistCall(session) {
       .sort((a, b) => String(a.at).localeCompare(String(b.at))),
   });
   if (rec) writeRecord(rec);
+}
+
+// ─── Per-call cost: provider session time, cost object, Twilio price, CSV call log ───
+const CALL_LOG_CSV = pathMod.join(DATA_DIR, 'call-log.csv');
+const callLog = costLib.createCsvLog(CALL_LOG_CSV);
+callLog.ensure().catch((err) => console.error(`[costs] cannot create the call log: ${err && err.code ? err.code : 'error'}`));
+/** Calls whose cost is still settling (waiting for Twilio's terminal status or price). SSE stays open meanwhile. */
+const costPending = new Map();
+/** How long to wait for Twilio's terminal status callback after the media stream ends before estimating. */
+const COST_STATUS_WAIT_MS = 15000;
+
+/** Seconds the speech-provider socket(s) of this call have been open (closed sockets plus any still open). */
+function providerSessionSeconds(session) {
+  let ms = session.providerSessionMs || 0;
+  const now = Date.now();
+  if (session.providerLiveSockets) for (const opened of session.providerLiveSockets.values()) ms += now - opened;
+  return Math.round(ms) / 1000;
+}
+
+function noteProviderSocketClosed(session, ws) {
+  const live = session.providerLiveSockets;
+  if (!live || !live.has(ws)) return;
+  session.providerSessionMs = (session.providerSessionMs || 0) + (Date.now() - live.get(ws));
+  live.delete(ws);
+  const rec = callRecord(session.callSid);
+  if (rec) rec.provider_session_seconds = providerSessionSeconds(session);
+}
+
+function callDurationSec(rec) {
+  const d = Number(rec.duration_seconds);
+  if (rec.duration_seconds != null && Number.isFinite(d) && d >= 0) return d;
+  const start = Date.parse(rec.answered_at || '');
+  if (!Number.isFinite(start)) return 0;
+  const end = rec.ended_at ? Date.parse(rec.ended_at) : Date.now();
+  return Number.isFinite(end) ? Math.max(0, Math.round((end - start) / 1000)) : 0;
+}
+
+/** Cost object for a call record, from the live session when there is one. */
+function computeCallCost(rec) {
+  const live = sessionsByCallSid.get(rec.call_id);
+  const provider = rec.provider || (live && live.provider) || DEFAULT_PROVIDER;
+  let providerSeconds = rec.provider_session_seconds != null ? Number(rec.provider_session_seconds) : null;
+  if (live && (live.providerLiveSockets || live.providerSessionMs)) providerSeconds = providerSessionSeconds(live);
+  return costLib.buildCost({
+    provider,
+    model: rec.model || (live && live.model) || providerRegistry.get(provider).model,
+    usage: (live && live.usage) || rec.usage,
+    providerSeconds,
+    durationSec: callDurationSec(rec),
+    direction: rec.direction,
+    ended: TERMINAL_STATUSES.has(rec.status) || rec.stream_status === 'ended',
+    twilio: rec.twilio_price || { status: 'pending' },
+    cfg: PRICING,
+  });
+}
+
+function writeCallLogRow(rec) {
+  if (!rec || !rec.cost || rec.cost.twilio_cost_status === 'pending') return Promise.resolve();
+  return callLog
+    .upsert(costLib.csvRowFromRecord(rec, rec.cost, PRICING.logTimeZone))
+    .catch((err) => console.error(`[costs] call log write failed callSid=${rec.call_id}: ${err && err.code ? err.code : 'error'}`));
+}
+
+/**
+ * Settle a call's cost: fetch Twilio's price (bounded retry), recompute the cost object, persist the record,
+ * emit the SSE `cost` event and upsert the CSV row. Never throws.
+ */
+async function refreshCallCost(callSid, { attempts = TWILIO_PRICE_ATTEMPTS, delayMs = TWILIO_PRICE_RETRY_MS } = {}) {
+  const rec = callRecord(callSid);
+  if (!rec) return null;
+  let tw = rec.twilio_price || { status: 'pending' };
+  if (COST_TRACKING && twilioClient) {
+    const r = await costLib.fetchTwilioPrice({ client: twilioClient, callSid, attempts, delayMs });
+    if (r.duration != null && rec.duration_seconds == null) rec.duration_seconds = r.duration;
+    if (r.price) tw = { status: 'actual', price: r.price };
+    else if (tw.status !== 'actual') {
+      tw = { status: 'estimated', price: null, note: r.error ? 'Twilio price fetch failed; estimated' : 'Twilio price not final yet; estimated' };
+    }
+    if (r.error) console.warn(`[costs] ${r.error} callSid=${callSid}`);
+  } else if (tw.status !== 'actual') {
+    tw = { status: 'estimated', price: null, note: COST_TRACKING ? 'Twilio client not configured; estimated' : 'COST_TRACKING=0; estimated' };
+  }
+  rec.twilio_price = tw;
+  rec.cost = computeCallCost(rec);
+  writeRecord(rec);
+  emitEvent(callSid, { type: 'cost', cost: rec.cost, ts: rec.cost.updated_at });
+  await writeCallLogRow(rec);
+  return rec.cost;
+}
+
+/** Twilio reported a terminal status: settle the cost in the background (never delays the webhook). */
+function scheduleCostFinalize(callSid) {
+  const rec = callRecord(callSid);
+  if (!rec) return;
+  const prev = costPending.get(callSid);
+  if (prev && prev.running) return;
+  if (prev && prev.timer) clearTimeout(prev.timer);
+  const entry = { running: true, timer: null };
+  costPending.set(callSid, entry);
+  refreshCallCost(callSid)
+    .catch(() => null)
+    .finally(() => {
+      if (costPending.get(callSid) === entry) costPending.delete(callSid);
+      maybeCloseStream(callSid);
+    });
+}
+
+/** The media stream ended: snapshot the cost; wait (bounded) for Twilio's terminal status before settling it. */
+function noteCallEndedForCost(callSid, rec) {
+  rec.cost = computeCallCost(rec);
+  if (TERMINAL_STATUSES.has(rec.status) || costPending.has(callSid)) return;
+  const entry = { running: false, timer: null };
+  entry.timer = setTimeout(() => {
+    if (costPending.get(callSid) !== entry) return;
+    scheduleCostFinalize(callSid);
+  }, COST_STATUS_WAIT_MS);
+  if (typeof entry.timer.unref === 'function') entry.timer.unref();
+  costPending.set(callSid, entry);
+}
+
+/** Run async jobs with bounded concurrency. */
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) {
+      const idx = i;
+      i += 1;
+      out[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return out;
 }
 
 function schedulePersist(session) {
@@ -5095,6 +5259,7 @@ app.post('/twilio/status', (req, res) => {
     else writeRecord(rec);
   }
   if (rec && TERMINAL_STATUSES.has(status)) scheduleOutcome(callSid, status);
+  if (rec && TERMINAL_STATUSES.has(status)) scheduleCostFinalize(callSid);
   if (rec) emitStatus(callSid, status);
   console.log(`[status] callSid=${callSid} status=${status}`);
   res.status(204).end();
@@ -5102,16 +5267,91 @@ app.post('/twilio/status', (req, res) => {
 
 function publicRecord(rec) {
   const done = TERMINAL_STATUSES.has(rec.status);
-  return { ...rec, done };
+  const { twilio_price, ...rest } = rec;
+  const stored = rec.cost && !sessionsByCallSid.has(rec.call_id);
+  return { ...rest, done, cost: stored ? rec.cost : computeCallCost(rec) };
 }
 
-app.get('/calls/:id', requireBridgeAuth, (req, res) => {
+app.get('/calls/:id', requireBridgeAuth, async (req, res) => {
   const id = String(req.params.id || '');
   const live = sessionsByCallSid.get(id);
   if (live) persistCall(live);
   const rec = callRecord(id);
   if (!rec) return res.status(404).json({ error: 'call not found' });
+  if (req.query.refreshCost === '1') await refreshCallCost(id, { attempts: 1, delayMs: 0 });
   res.json(publicRecord(rec));
+});
+
+app.post('/calls/:id/refresh-cost', requireBridgeAuth, async (req, res) => {
+  const id = String(req.params.id || '');
+  const rec = callRecord(id);
+  if (!rec) return res.status(404).json({ error: 'call not found' });
+  const cost = await refreshCallCost(id, { attempts: 1, delayMs: 0 });
+  res.json({ ok: true, call_id: id, cost });
+});
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function validIsoDate(s) {
+  if (!ISO_DATE_RE.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/** Parse ?date / ?from / ?to. Returns { ok, from, to } or { ok: false, error }. */
+function parseCostFilters(q) {
+  const date = q.date != null ? String(q.date) : '';
+  const from = q.from != null ? String(q.from) : '';
+  const to = q.to != null ? String(q.to) : '';
+  for (const [name, v] of [['date', date], ['from', from], ['to', to]]) {
+    if (v && !validIsoDate(v)) return { ok: false, error: `${name} must be YYYY-MM-DD` };
+  }
+  if (date && (from || to)) return { ok: false, error: 'use either date or from/to' };
+  if (from && to && from > to) return { ok: false, error: 'from must be on or before to' };
+  return { ok: true, from: date || from, to: date || to };
+}
+
+function filterCostRows(rows, f) {
+  return rows.filter((r) => (!f.from || r.date >= f.from) && (!f.to || r.date <= f.to));
+}
+
+async function costRows(req) {
+  const f = parseCostFilters(req.query || {});
+  if (!f.ok) return f;
+  let rows = filterCostRows(await callLog.readRows(), f);
+  let refreshed;
+  if (req.query.refresh === '1') {
+    const stale = rows.filter((r) => r.twilio_cost_status !== 'actual' && callRecord(r.call_sid));
+    await mapLimit(stale, 4, (r) => refreshCallCost(r.call_sid, { attempts: 1, delayMs: 0 }));
+    refreshed = stale.length;
+    rows = filterCostRows(await callLog.readRows(), f);
+  }
+  return { ok: true, rows, refreshed };
+}
+
+app.get('/costs', requireBridgeAuth, async (req, res) => {
+  try {
+    const r = await costRows(req);
+    if (!r.ok) return res.status(400).json({ error: r.error });
+    const { daily, totals } = costLib.summarizeRows(r.rows);
+    const body = { currency: 'USD', calls: r.rows, daily, totals };
+    if (r.refreshed !== undefined) body.refreshed = r.refreshed;
+    res.json(body);
+  } catch (err) {
+    res.status(500).json({ error: 'cannot read the call log' });
+  }
+});
+
+app.get('/costs/csv', requireBridgeAuth, async (req, res) => {
+  try {
+    const r = await costRows(req);
+    if (!r.ok) return res.status(400).json({ error: r.error });
+    res
+      .status(200)
+      .set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="call-log.csv"' })
+      .send(costLib.rowsToCsv(r.rows));
+  } catch (err) {
+    res.status(500).json({ error: 'cannot read the call log' });
+  }
 });
 
 app.get('/calls', requireBridgeAuth, async (req, res) => {
@@ -5230,18 +5470,30 @@ function emitEvent(callSid, ev) {
   const subs = sseSubscribers.get(callSid);
   if (subs) for (const res of subs) sseWrite(res, ev);
   const closeNow =
-    (ev.type === 'status' && ev.status === 'ended' && !outcomePending.has(callSid)) ||
-    (ev.type === 'outcome' && rec.stream_status === 'ended');
-  if (closeNow && subs) {
-    for (const res of subs) {
-      try {
-        res.end();
-      } catch {
-        /* ignore */
-      }
+    ((ev.type === 'status' && ev.status === 'ended') || ev.type === 'outcome' || ev.type === 'cost') && streamDone(callSid, rec);
+  if (closeNow && subs) closeSubscribers(callSid, subs);
+}
+
+/** SSE streams close once the call has ended and both its outcome and cost have settled. */
+function streamDone(callSid, rec) {
+  return rec.stream_status === 'ended' && !outcomePending.has(callSid) && !costPending.has(callSid);
+}
+
+function maybeCloseStream(callSid) {
+  const rec = callRecord(callSid);
+  const subs = sseSubscribers.get(callSid);
+  if (rec && subs && streamDone(callSid, rec)) closeSubscribers(callSid, subs);
+}
+
+function closeSubscribers(callSid, subs) {
+  for (const res of subs) {
+    try {
+      res.end();
+    } catch {
+      /* ignore */
     }
-    sseSubscribers.delete(callSid);
   }
+  sseSubscribers.delete(callSid);
 }
 
 function mapStreamStatus(twilioStatus) {
@@ -5258,11 +5510,14 @@ function emitStatus(callSid, twilioStatus) {
   const RANK = { ringing: 1, in_progress: 2, ended: 3 };
   if ((RANK[rec.stream_status] || 0) >= RANK[status]) return;
   rec.stream_status = status;
+  const ev = { type: 'status', status, ts: new Date().toISOString() };
   if (status === 'ended') {
     const live = sessionsByCallSid.get(callSid);
     if (live) failPendingQuestions(live);
+    noteCallEndedForCost(callSid, rec);
+    ev.cost = rec.cost;
   }
-  emitEvent(callSid, { type: 'status', status, ts: new Date().toISOString() });
+  emitEvent(callSid, ev);
   writeRecord(rec);
 }
 
@@ -5449,8 +5704,11 @@ function setOutcome(callSid, outcome, { force = false } = {}) {
   if (rec) {
     rec.outcome = o;
     outcomePending.delete(callSid);
-    emitEvent(callSid, { type: 'outcome', outcome: o, ts: o.at });
+    const cost = rec.cost || computeCallCost(rec);
+    emitEvent(callSid, { type: 'outcome', outcome: o, cost, ts: o.at });
     writeRecord(rec);
+    // The CSV outcome column follows the outcome once the cost has settled.
+    writeCallLogRow(rec);
   }
   return o;
 }
@@ -5704,7 +5962,7 @@ app.get('/calls/:id/stream', requireBridgeAuth, (req, res) => {
   res.flushHeaders();
   res.write(': connected\n\n');
   for (const ev of rec.events || []) sseWrite(res, ev);
-  if (rec.stream_status === 'ended' && !outcomePending.has(id)) return res.end();
+  if (streamDone(id, rec)) return res.end();
   let subs = sseSubscribers.get(id);
   if (!subs) sseSubscribers.set(id, (subs = new Set()));
   subs.add(res);
@@ -6496,6 +6754,13 @@ module.exports = {
   agentAudible,
   playbackActive,
   dtmfTranscriptLabel,
+  computeCallCost,
+  refreshCallCost,
+  scheduleCostFinalize,
+  providerSessionSeconds,
+  callLog,
+  CALL_LOG_CSV,
+  PRICING,
 };
 
 // Test seams stay off unless the shell had NODE_ENV=test before this module

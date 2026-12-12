@@ -63,3 +63,25 @@ Authorization: Bearer <BRIDGE_API_KEY>
 
 { "callSid": "CAxxxx", "voice": "Eve" }
 ```
+
+## Costs
+
+```
+GET {BRIDGE}/calls/CAxxxx?refreshCost=1
+Authorization: Bearer <BRIDGE_API_KEY>
+```
+
+```
+POST {BRIDGE}/calls/CAxxxx/refresh-cost
+Authorization: Bearer <BRIDGE_API_KEY>
+```
+
+```
+GET {BRIDGE}/costs?date=2026-12-12
+GET {BRIDGE}/costs?from=2026-12-01&to=2026-12-31&refresh=1
+GET {BRIDGE}/costs/csv?from=2026-12-01&to=2026-12-31
+Authorization: Bearer <BRIDGE_API_KEY>
+```
+
+`/costs` returns `{currency, calls, daily, totals, refreshed?}`; `/costs/csv` returns the same rows as `text/csv`
+(`call-log.csv`). Bad dates are 400; a missing or wrong token is 401. See [API.md](API.md#cost).

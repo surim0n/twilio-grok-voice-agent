@@ -8,3 +8,4 @@ npm-debug.log*
 last-transcript.json
 *.pem
 cloudflared/*.json
+data/

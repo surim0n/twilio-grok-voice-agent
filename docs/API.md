@@ -6,8 +6,11 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 | Method and path | Body | Returns |
 | --- | --- | --- |
 | `POST /call` | `{to, instructions, greeting?, voice?, provider?, model?, allow_handoff?, callee_is_owner?, task?, facts?, amd?, on_voicemail?, voicemail_message?, max_call_minutes?, max_hold_minutes?}` (see [POST /call options](#post-call-options)); `to` in E.164; `callee_is_owner:true` marks the callee as the owner (automatic when `to` is `OWNER_PHONE`; any non-boolean is 400); `provider` is `xai` or `openai` (default `VOICE_PROVIDER`); `model` is `"mini"` (openai) or a model id; `voice` must be one of that provider's voices; `allow_handoff:false` disables handoff for this call | `{call_id, status, to, from, provider, model, voice, calleeIsOwner, ...}`. 400 for an unknown provider, a provider without an API key (`provider not configured: …`), or an unknown voice/model, always before anything is dialled |
-| `GET /calls/{call_id}` | | Call record (below) |
-| `GET /calls?limit=20` | | Recent calls, newest first, without transcripts |
+| `GET /calls/{call_id}` | `?refreshCost=1` (optional) | Call record (below), with `cost`. `refreshCost=1` fetches Twilio's price once first |
+| `GET /calls?limit=20` | | Recent calls, newest first, without transcripts; each item has `cost` |
+| `POST /calls/{call_id}/refresh-cost` | | `{ok, call_id, cost}` after fetching Twilio's price once; 404 unknown call |
+| `GET /costs` | `?date=YYYY-MM-DD`, or `?from=YYYY-MM-DD&to=YYYY-MM-DD` (inclusive), `?refresh=1` | Cost report from the CSV call log (see [Cost](#cost)); 400 bad dates |
+| `GET /costs/csv` | same filters | `text/csv` download (`call-log.csv`), header row always included |
 | `POST /calls/{call_id}/end` | | `{ok, call_id}`; hangs up |
 | `GET /calls/{call_id}/stream` | | Server-Sent Events (below) |
 | `POST /calls/{call_id}/say` | `{note}` | `{ok, urgent}`; 409 if the call is not live |
@@ -187,7 +190,9 @@ It is set a second or two after the call ends (longer when extracted). `GET /cal
 ## Live stream (SSE)
 
 `GET /calls/{call_id}/stream` replays every event so far, then streams live. It sends a `: heartbeat` comment every 15 s and
-closes after `ended` (or, when the outcome is still being worked out, right after the `outcome` event that follows it).
+closes once the call has `ended` and both its outcome and its cost have settled: right after `ended`, or after the `outcome`
+or `cost` event that follows it (the cost waits up to 15 s for Twilio's final status callback, then a few seconds for the
+price).
 Each event has an `event:` name equal to its `type`, and JSON `data`:
 
 ```
@@ -204,9 +209,14 @@ Each event has an `event:` name equal to its `type`, and JSON `data`:
 {"type":"status","status":"hold_cap_reached","holdMinutes":30,"ts":"…"}
 {"type":"question","question_id":"q_…","text":"On hold for 30 min, still waiting; end with POST /calls/CA…/end","kind":"hold_cap","ts":"…"}
 {"type":"status","status":"hold_ended","holdSeconds":1834,"totalHoldSeconds":1834,"ts":"…"}
-{"type":"outcome","outcome":{"outcome":"done","summary":"…","source":"agent","at":"…"},"ts":"…"}
-{"type":"status","status":"ended","ts":"…"}
+{"type":"outcome","outcome":{"outcome":"done","summary":"…","source":"agent","at":"…"},"cost":{…},"ts":"…"}
+{"type":"status","status":"ended","cost":{…},"ts":"…"}
+{"type":"cost","cost":{…},"ts":"…"}
 ```
+
+`ended` and `outcome` carry the cost as known at that moment (usually `status:"estimated"`, Twilio still `pending`). The
+`cost` event follows when the Twilio price is settled (`actual`, or `estimated` when Twilio has no final price yet) and again
+after any refresh while the stream is open.
 
 Status only moves forward. A callee line is emitted once, after it settles (`CALLEE_SETTLE_MS`, default 350 ms) or as soon as
 the agent starts replying.
@@ -302,3 +312,85 @@ The stream reports it as `handoff` events, also kept in the transcript as privat
 
 A voicemail or call screener that picks up counts as answered. Save your Twilio number as a contact so your phone rings
 through.
+
+## Cost
+
+Every call record has a `cost` object (also on each `GET /calls` item, the `ended` / `outcome` / `cost` stream events):
+
+```json
+{
+  "currency": "USD",
+  "status": "actual",
+  "twilio_cost_usd": 0.028,
+  "twilio_cost_status": "actual",
+  "twilio_price_unit": "USD",
+  "provider": "openai",
+  "model": "gpt-realtime-2.1",
+  "provider_cost_usd": 0.43376,
+  "provider_cost_basis": "tokens",
+  "total_cost_usd": 0.46176,
+  "duration_sec": 94,
+  "usage": {
+    "input_audio_tokens": 5200,
+    "cached_input_tokens": 1800,
+    "output_audio_tokens": 4100,
+    "input_text_tokens": 2400,
+    "output_text_tokens": 310
+  },
+  "rates": {
+    "audio_in": 32, "audio_in_cached": 0.4, "audio_out": 64,
+    "text_in": 4, "text_in_cached": 0.4, "text_out": 24,
+    "image_in": 5, "image_in_cached": 0.5,
+    "unit": "USD per 1M tokens", "model_key": "gpt-realtime-2.1"
+  },
+  "rates_source": "builtin",
+  "updated_at": "2026-12-12T18:04:41.000Z"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `pending` while the call is live; `actual` once Twilio's real price is in; otherwise `estimated`. Provider cost is always computed. |
+| `twilio_cost_usd` | Twilio's `Call.price` as a positive number, or the estimate `ceil(duration_sec / 60)` × fallback rate for the direction. |
+| `twilio_cost_status` | `pending` (call not final yet), `estimated`, or `actual`. |
+| `twilio_price_unit` | `USD`. If Twilio reports another currency, its value is kept in `twilio_cost_reported`, `twilio_price_unit` names that currency, the total uses the USD estimate and `note` explains. |
+| `provider_cost_usd`, `provider_cost_basis` | OpenAI: `tokens` (sum of every `response.done` `usage`, cached input at the cached rate). xAI: `duration` (seconds the provider socket was open × per-minute rate, billed per second). |
+| `total_cost_usd` | `twilio_cost_usd + provider_cost_usd`, rounded to 6 decimals like every USD value. |
+| `rates` | The rates actually used. xAI: `{usd_per_min, billed_seconds}`. While Twilio is not `actual`, also `twilio_fallback_usd_per_min`. |
+| `rates_source` | `builtin`, `env` (an env override was used) or `fallback` (unknown OpenAI model, priced as `gpt-realtime-2.1`). |
+| `note` | Optional, e.g. why Twilio is estimated. |
+
+Twilio's price is fetched in the background when Twilio reports the final status (2 attempts, 3 s apart; never delays the
+webhook). Twilio often publishes the price a little later, so a fresh call is usually `estimated`. Refresh later with
+`POST /calls/{id}/refresh-cost`, `GET /calls/{id}?refreshCost=1` or `GET /costs?refresh=1`. Rates and the env overrides are
+in [CONFIGURATION.md](CONFIGURATION.md#cost-tracking).
+
+### CSV call log and `/costs`
+
+`DATA_DIR/call-log.csv` has one row per finished call, columns in this order:
+
+```
+date,started_at,ended_at,call_id,call_sid,direction,provider,model,duration_sec,twilio_cost_usd,twilio_cost_status,provider_cost_usd,total_cost_usd,currency,outcome,input_audio_tokens,cached_input_tokens,output_audio_tokens,input_text_tokens,output_text_tokens
+```
+
+`date` is the day of `started_at` in `COST_LOG_TZ` (default UTC). `outcome` is the outcome enum (`done`, `voicemail`,
+`no_answer`, …) or Twilio's status; never free text. No phone numbers, names, DTMF, transcripts or instructions. Fields are
+RFC 4180 quoted, and string fields starting with `=`, `+`, `-` or `@` get a leading `'` (spreadsheet formula guard).
+
+`GET /costs` returns the rows (numbers as numbers) plus rollups:
+
+```json
+{
+  "currency": "USD",
+  "calls": [{"date": "2026-12-12", "call_sid": "CA…", "total_cost_usd": 0.46176, "...": "every CSV column"}],
+  "daily": [{"date": "2026-12-12", "callCount": 3, "totalDurationSec": 240, "twilioCostUsd": 0.07, "providerCostUsd": 0.61, "totalCostUsd": 0.68}],
+  "totals": {"callCount": 3, "totalDurationSec": 240, "twilioCostUsd": 0.07, "providerCostUsd": 0.61, "totalCostUsd": 0.68},
+  "refreshed": 1
+}
+```
+
+`?date=YYYY-MM-DD` picks one day; `?from=` / `?to=` an inclusive range (either end optional). Invalid dates, `from` after
+`to`, or `date` combined with `from`/`to` are 400. `?refresh=1` first fetches Twilio's price for matching calls whose
+`twilio_cost_status` is not `actual` (4 at a time), updates their records and CSV rows, and adds `refreshed` (how many were
+tried). `GET /costs/csv` takes the same filters and returns `text/csv` with `Content-Disposition: attachment;
+filename="call-log.csv"`.

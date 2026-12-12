@@ -1,7 +1,10 @@
+# cp .env.example .env   (fill in the keys, PUBLIC_HOST, OWNER_NAME, BRIDGE_TOKEN)
+# docker compose up -d
+# Call records land in ./data/calls/, the cost log in ./data/call-log.csv.
 services:
   bridge:
     image: ghcr.io/surim0n/twilio-grok-voice-agent:latest
-    # build: .            # or build locally
+    # build: .            # or build from source: uncomment, then docker compose up -d --build
     restart: unless-stopped
     env_file: .env
     environment:

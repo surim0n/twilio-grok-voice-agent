@@ -13,6 +13,7 @@ agent's secret store, never in chat or logs.
 - `POST BASE/calls/{call_id}/dtmf` with `{"digits": "1"}` to press keys yourself (operator override; `w`/`W` = 0.5/1 s pause). Usually unnecessary: the voice agent navigates menus itself.
 - `POST BASE/calls/{call_id}/transfer` with `{"reason": "..."}` to hand the call to your user's phone (when they want to take over). Watch for `handoff` events on the stream.
 - `GET BASE/calls/{call_id}` for the final transcript. `POST BASE/calls/{call_id}/end` to hang up.
+- `GET BASE/costs?date=YYYY-MM-DD` (or `?from=&to=`) for what calls cost per day; `POST BASE/calls/{call_id}/refresh-cost` to pull Twilio's final price later.
 
 All requests send `Authorization: Bearer <token>`.
 
@@ -51,3 +52,30 @@ All requests send `Authorization: Bearer <token>`.
   `needs_owner`), `summary`, `reference_numbers`, `names`, `dates`, `next_steps`, `commitments_made`, `callback_info`, and
   `source` (`agent`, `status`, `extracted` from the transcript, or `missing`). Use it, plus the transcript, to report to your
   user: what happened, what was agreed, follow-ups.
+- **Cost.** When a call ends, read `cost.total_cost_usd` (from `GET /calls/{call_id}`, or the `cost` on the `outcome` /
+  `ended` stream events, then the follow-up `cost` event) and tell your user, with `cost.status`: for example "this call cost
+  about $0.42 all in, Twilio estimated". `status` is `actual` once Twilio's real price is in, `estimated` before that (Twilio
+  publishes prices a little after the call), `pending` while the call is live. Exact schema:
+
+  ```json
+  {
+    "currency": "USD",
+    "status": "actual | estimated | pending",
+    "twilio_cost_usd": 0.028,
+    "twilio_cost_status": "actual | estimated | pending",
+    "twilio_price_unit": "USD",
+    "provider": "openai | xai",
+    "model": "gpt-realtime-2.1",
+    "provider_cost_usd": 0.43376,
+    "provider_cost_basis": "tokens | duration",
+    "total_cost_usd": 0.46176,
+    "duration_sec": 94,
+    "usage": {"input_audio_tokens": 5200, "cached_input_tokens": 1800, "output_audio_tokens": 4100, "input_text_tokens": 2400, "output_text_tokens": 310},
+    "rates": {"...": "rates actually used"},
+    "rates_source": "builtin | env | fallback",
+    "updated_at": "2026-12-12T18:04:41.000Z"
+  }
+  ```
+
+  For a daily or weekly total use `GET /costs` (`totals.totalCostUsd`, `daily[]`); add `?refresh=1` to replace estimates with
+  Twilio's actual prices first.

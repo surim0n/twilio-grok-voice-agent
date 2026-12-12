@@ -388,5 +388,40 @@ outcome extraction. Only the key count is kept (pauses `w`/`W` are not counted):
 `[DTMF …]` tag (from older records) with `[DTMF keypress]`. Routine logs carry the call goal's length and the length of
 suppressed stage directions, never their text; `LOG_TRANSCRIPTS=1` remains the only switch that logs spoken text.
 | `CALLEE_SETTLE_MS` | `350` | A callee line is emitted on the stream once it has been stable this long (or as soon as the agent starts replying). |
+| `COST_TRACKING` | `1` | Fetch Twilio's actual call price (`Call.price`) when a call ends. Default on; exactly `0` disables the fetch only (the Twilio part of the cost is then estimated). Provider cost is always computed. |
+| `TWILIO_PRICE_ATTEMPTS` | `2` | Twilio price fetch attempts when a call ends (1 to 5). The fetch runs in the background and never delays the status webhook. |
+| `TWILIO_PRICE_RETRY_MS` | `3000` | Delay between those attempts in milliseconds (`0` allowed). |
+| `OPENAI_REALTIME_PRICING_JSON` | built-in table | JSON object merged over the built-in OpenAI Realtime rates (USD per 1M tokens), e.g. `{"gpt-realtime-2.1":{"audio_in":32,"audio_in_cached":0.4,"audio_out":64,"text_in":4,"text_in_cached":0.4,"text_out":24}}`. Keys: `audio_in`, `audio_in_cached`, `audio_out`, `text_in`, `text_in_cached`, `text_out`, `image_in`, `image_in_cached`. Invalid JSON or values warn once and the built-in table is used. |
+| `XAI_VOICE_USD_PER_MIN` | `0.08` | xAI Grok Voice price per minute of provider session, billed per second (no rounding up). |
+| `TWILIO_FALLBACK_OUTBOUND_USD_PER_MIN` | `0.0140` | Twilio estimate for outbound calls, used only until Twilio reports the real price. Billed per started minute. |
+| `TWILIO_FALLBACK_INBOUND_USD_PER_MIN` | `0.0085` | Same for inbound calls (local number). |
+| `COST_LOG_TZ` | `UTC` | IANA time zone (e.g. `America/Toronto`) for the `date` column of `DATA_DIR/call-log.csv` and the `/costs` date filters. Invalid values warn and use UTC. |
+
+### Cost tracking
+
+Every call gets a `cost` object (see [API.md](API.md#cost)). Provider cost: OpenAI from the `usage` of every `response.done`
+(audio, text and image tokens, cached input at the cached rate); xAI from the seconds the provider socket was open. Twilio
+cost: the real `Call.price` fetched when the call ends, or an estimate (`ceil(duration / 60)` minutes at the fallback rate for
+the call direction) until it is available; `GET /costs?refresh=1` or `POST /calls/{id}/refresh-cost` fetches it again later.
+Built-in rates (USD) were checked on 2026-12-12:
+
+| Model | audio in | cached audio in | audio out | text in | cached text in | text out |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gpt-realtime-2.1` | 32.00 | 0.40 | 64.00 | 4.00 | 0.40 | 24.00 |
+| `gpt-realtime-2.1-mini` | 10.00 | 0.30 | 20.00 | 0.60 | 0.06 | 2.40 |
+| `gpt-realtime` | 32.00 | 0.40 | 64.00 | 4.00 | 0.40 | 16.00 |
+| `gpt-realtime-mini` | 10.00 | 0.30 | 20.00 | 0.60 | 0.06 | 2.40 |
+| `gpt-4o-realtime-preview` | 40.00 | 2.50 | 80.00 | 5.00 | 2.50 | 20.00 |
+
+Per 1M tokens. Image input: `gpt-realtime-2.1` 5.00 / cached 0.50, `gpt-realtime-2.1-mini` 0.80 / cached 0.08, other models
+use their text rates. Models match by exact name, then by the longest known name followed by `-` (so dated snapshots
+resolve); an unknown model uses the `gpt-realtime-2.1` rates with `rates_source: "fallback"`. When a `usage` reports
+`cached_tokens` without `cached_tokens_details`, cached tokens are attributed to text first, then audio, then image (the
+conservative choice: audio stays at the higher uncached rate). xAI Grok Voice: 0.08 per minute. Twilio fallback (US and
+Canada): 0.0140 per minute outbound, 0.0085 inbound. Prices change; set the variables above rather than editing code.
+
+The CSV log `DATA_DIR/call-log.csv` has one row per finished call (header created on startup). A row is rewritten in place
+when its Twilio cost moves from estimated to actual or the outcome arrives. Writes are serialized and atomic (temp file +
+rename). It holds ids, enums, numbers and timestamps only: no phone numbers, names, DTMF, transcripts or instructions.
 
 Recommended for person-to-person calls: `VAD_SILENCE_MS=500` and `AUTO_HANGUP=1` (see the table above for both).

@@ -12,7 +12,7 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: node --check src/server.js
+      - run: for f in src/*.js src/providers/*.js; do node --check "$f" || exit 1; done
       - name: tests
         run: |
           for t in test/*.js; do

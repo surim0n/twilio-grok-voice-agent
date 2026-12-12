@@ -373,11 +373,20 @@ MIT — see LICENSE.
 | `INBOUND_CALLS` | `1` | `0` rejects inbound calls with a busy signal (Twilio does not bill rejected calls). |
 | `ENABLE_AMD` | `1` | Twilio answering machine detection on outbound calls (`MachineDetection=DetectMessageEnd`, `AsyncAmd=true`, result POSTed to `/twilio/amd`). Exactly `0` disables it. Billed by Twilio per call; the machine result takes a few seconds. No extra Media Stream is used, so `<Connect><Stream>` is unaffected. Inbound calls never use AMD. |
 | `MAX_CALL_MINUTES` | `60` | Default call length cap (minutes, at most 240), sent to Twilio as `timeLimit`. `POST /call` `max_call_minutes` overrides it. |
+| `PROVIDER_SESSION_ACK_MS` | `8000` | How long the speech provider (xAI or OpenAI) has to acknowledge the session config (`session.updated`) after the bridge opens its socket. Missed, a permanent provider error (bad API key, unknown model, no quota, rejected session config, HTTP 400/401/403/404 on connect), or a transient disconnect that still fails after 3 reconnects all end the call the same way, once: the caller hears "Sorry, we're having a technical problem. We'll call back shortly." (TwiML `<Say>`, `TWILIO_SAY_VOICE`) and the call hangs up (REST hangup if that update fails). The record gets `provider_failure: {reason, at}`, outcome `failed` with `source:"provider_failed"` and a short non-secret `error`, and a `provider_failed` stream event. A transient disconnect that reconnects keeps the call going. |
 | `MAX_HOLD_MINUTES` | `30` | Minutes on one hold before the bridge emits `hold_cap_reached` and a `question` asking whether to keep waiting (it keeps waiting by default). `POST /call` `max_hold_minutes` overrides it. |
 | `ENABLE_OUTCOME_EXTRACTION` | `1` | When a call ends without the agent's `report_outcome`, read the transcript with the provider's text model to fill `outcome` (`source:"extracted"`). Exactly `0` disables it (`outcome` is then `source:"missing"`). |
 | `OUTCOME_MODEL_XAI` | `grok-3-mini` | xAI chat model for outcome extraction (`https://api.x.ai/v1/chat/completions`, uses `XAI_API_KEY`). |
 | `OUTCOME_MODEL_OPENAI` | `gpt-4.1-mini` | OpenAI chat model for outcome extraction on openai calls (uses `OPENAI_API_KEY`). Falls back to the other provider if the call's provider has no key. |
 | `OUTCOME_TIMEOUT_MS` | `20000` | Timeout for one extraction request. On timeout or error the outcome is `source:"missing"` with `error`. |
+
+**DTMF redaction.** Keypresses can be PINs or account numbers, so the digits themselves (sent by the agent or the operator,
+received from the far end, or rejected by the agent's guards) never go to logs, transcripts, stream events, the call record or
+outcome extraction. Only the key count is kept (pauses `w`/`W` are not counted): transcript lines read
+`[DTMF: 5 digits, sent]`, `[DTMF: 5 digits, sent by operator]` or `[DTMF: 1 digit, received]`, and the `dtmf` event carries
+`count`. The `press_digits` tool result tells the model only `sent N digits`. Outcome extraction also replaces any other
+`[DTMF …]` tag (from older records) with `[DTMF keypress]`. Routine logs carry the call goal's length and the length of
+suppressed stage directions, never their text; `LOG_TRANSCRIPTS=1` remains the only switch that logs spoken text.
 | `CALLEE_SETTLE_MS` | `350` | A callee line is emitted on the stream once it has been stable this long (or as soon as the agent starts replying). |
 
 Recommended for person-to-person calls: `VAD_SILENCE_MS=500` and `AUTO_HANGUP=1` (see the table above for both).

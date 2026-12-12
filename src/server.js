@@ -114,6 +114,15 @@ const MAX_CALL_MINUTES_LIMIT = 240;
 const MAX_CALL_MINUTES = Math.min(positiveNumber(process.env.MAX_CALL_MINUTES, 60), MAX_CALL_MINUTES_LIMIT);
 /** Minutes on hold before the operator is asked whether to keep waiting. POST /call max_hold_minutes overrides it. */
 const MAX_HOLD_MINUTES = Math.min(positiveNumber(process.env.MAX_HOLD_MINUTES, 30), MAX_CALL_MINUTES_LIMIT);
+/**
+ * Deadline (ms) for the speech provider to acknowledge the session config (session.updated) after the socket is
+ * created. Missed -> provider failure: the caller hears a short apology and the call ends.
+ */
+const PROVIDER_SESSION_ACK_MS = positiveNumber(process.env.PROVIDER_SESSION_ACK_MS, 8000);
+/** Spoken (TwiML <Say>) before hanging up when the speech provider fails mid-call. */
+const PROVIDER_FAILURE_LINE = "Sorry, we're having a technical problem. We'll call back shortly.";
+/** Reconnect attempts after a transient provider disconnect before the call is ended. */
+const PROVIDER_MAX_RECONNECTS = 3;
 
 function positiveNumber(raw, fallback) {
   const n = Number(raw);
@@ -615,6 +624,10 @@ const BARGE_IN_COOLDOWN_MS = Number(process.env.BARGE_IN_COOLDOWN_MS || 450);
 const BARGE_IN_CONFIRM_MS = Number(process.env.BARGE_IN_CONFIRM_MS || 280);
 // Don't allow barge-in clear in the first moments of an agent utterance (avoids chop on first syllable).
 const BARGE_IN_MIN_AGENT_MS = Number(process.env.BARGE_IN_MIN_AGENT_MS || 300);
+/** Send a Twilio playback mark at least this often (ms of agent audio) so barge-in knows what was heard. */
+const PLAYBACK_MARK_EVERY_MS = 250;
+/** Lost-mark safety net: playback counts as finished this long after its estimated end even without the mark echo. */
+const PLAYBACK_MARK_GRACE_MS = 2000;
 // Soft auto-continue: after agent finishes a turn, wait this long for a reaction, then keep going.
 const SOFT_CONTINUE_MS = Number(process.env.SOFT_CONTINUE_MS || 400);
 const SOFT_CONTINUE_MAX = Number(process.env.SOFT_CONTINUE_MAX || 8);
@@ -1556,6 +1569,18 @@ function createSession({
     nameAcked: false,
     silentOnNonHumanIntroSent: false,
     fastAnswerText: '',
+    // Playback marks sent to Twilio and not yet echoed (see sendPlaybackMark / notePlaybackMarkEcho).
+    playbackMarks: [],
+    playbackMarkSeq: 0,
+    clearedMarkNames: new Set(),
+    // Provider health (see failProvider).
+    providerAckTimer: null,
+    providerSessionAcked: false,
+    providerPermanentError: '',
+    providerFailed: false,
+    // AMD idempotency (see applyAmdResult).
+    amdAction: '',
+    voicemailMark: '',
   };
   sessionsByCallSid.set(callSid, session);
   return session;
@@ -2357,7 +2382,7 @@ function suppressStageDirection(session, text, opts) {
     const kind = isToolMessageSpeech(text) ? 'tool message' : 'stage direction';
     cancelGrokResponse(session, kind === 'tool message' ? 'tool-message' : 'stage-direction');
     console.log(
-      `[transcript] suppressed ${kind} callSid=${session.callSid} text=${String(text).slice(0, 80)}`
+      `[transcript] suppressed ${kind} callSid=${session.callSid} chars=${String(text).length}`
     );
   }
   return true;
@@ -2556,6 +2581,7 @@ function sendGrok(session, obj) {
 function cancelGrokResponse(session, reason) {
   clearBargeInTimer(session);
   clearSoftContinue(session);
+  // OpenAI: response.cancel also truncates the playing item at the last acknowledged playback mark.
   sendGrok(session, { type: 'response.cancel' });
   // Do not clear Twilio's buffer while in-band DTMF is being played out,
   // or the tones themselves would be cut.
@@ -2571,6 +2597,7 @@ function cancelGrokResponse(session, reason) {
     );
     // Twilio's buffer is empty now: the next agent audio starts playing as soon as it arrives.
     session.playbackEndsAt = Date.now();
+    resetPlaybackMarks(session);
   }
   session.agentSpeaking = false;
   session.agentSpeakStartedAt = 0;
@@ -2590,10 +2617,76 @@ function notePlaybackChunk(session, event, payloadB64, now) {
   const itemId = event.item_id || '';
   const queuedUntil = Math.max(now, session.playbackEndsAt || 0);
   if (!session.playback || session.playback.itemId !== itemId) {
-    session.playback = { itemId, contentIndex: event.content_index || 0, startAt: queuedUntil, sentBytes: 0 };
+    session.playback = { itemId, contentIndex: event.content_index || 0, startAt: queuedUntil, sentBytes: 0, ackedMs: null, markedMs: 0 };
   }
   session.playback.sentBytes += bytes;
   session.playbackEndsAt = queuedUntil + bytes / 8;
+}
+
+/**
+ * Queue a Twilio `mark` behind the audio sent so far. Twilio echoes each mark once the audio before it has
+ * played, or at once (in order) when the buffer is cleared. `final` marks a response end.
+ */
+function sendPlaybackMark(session, { final = false, name } = {}) {
+  if (!session.twilioWs || session.twilioWs.readyState !== WebSocket.OPEN || !session.streamSid) return '';
+  if (!Array.isArray(session.playbackMarks)) session.playbackMarks = [];
+  session.playbackMarkSeq = (session.playbackMarkSeq || 0) + 1;
+  const markName = name || `pb_${session.playbackMarkSeq}`;
+  const p = session.playback;
+  const audioMs = p ? Math.floor(p.sentBytes / 8) : 0;
+  session.playbackMarks.push({ name: markName, itemId: p ? p.itemId : '', audioMs, final });
+  if (p) p.markedMs = audioMs;
+  session.twilioWs.send(JSON.stringify({ event: 'mark', streamSid: session.streamSid, mark: { name: markName } }));
+  return markName;
+}
+
+/** After an audio chunk: mark roughly every PLAYBACK_MARK_EVERY_MS of audio so truncation is close to what was heard. */
+function maybeSendPlaybackMark(session) {
+  const p = session.playback;
+  if (!p) return;
+  if (Math.floor(p.sentBytes / 8) - (p.markedMs || 0) >= PLAYBACK_MARK_EVERY_MS) sendPlaybackMark(session);
+}
+
+/** Twilio cleared its buffer: every outstanding mark is void (Twilio still echoes them; they are ignored). */
+function resetPlaybackMarks(session) {
+  if (!(session.clearedMarkNames instanceof Set)) session.clearedMarkNames = new Set();
+  for (const m of session.playbackMarks || []) session.clearedMarkNames.add(m.name);
+  if (session.pendingPlaybackMark) session.clearedMarkNames.add(session.pendingPlaybackMark);
+  // Bounded: old names only matter until Twilio has echoed them.
+  if (session.clearedMarkNames.size > 500) session.clearedMarkNames = new Set([...session.clearedMarkNames].slice(-200));
+  session.playbackMarks = [];
+}
+
+/**
+ * A mark came back from Twilio: the audio before it has been heard. Marks echo in order, so everything up to
+ * it is done. Returns { known, cleared } (cleared = the mark was voided by a `clear`, its audio was cut).
+ */
+function notePlaybackMarkEcho(session, markName) {
+  const cleared = Boolean(session.clearedMarkNames && session.clearedMarkNames.has(markName));
+  if (cleared) {
+    session.clearedMarkNames.delete(markName);
+    return { known: false, cleared: true };
+  }
+  const marks = session.playbackMarks || [];
+  const idx = marks.findIndex((m) => m.name === markName);
+  if (idx < 0) return { known: false, cleared: false };
+  const m = marks[idx];
+  session.playbackMarks = marks.slice(idx + 1);
+  if (session.playback && m.itemId === session.playback.itemId) {
+    session.playback.ackedMs = Math.max(session.playback.ackedMs || 0, m.audioMs);
+  }
+  return { known: true, cleared: false };
+}
+
+/** Twilio still has agent audio queued (a mark is outstanding), bounded by the estimated end plus a grace period. */
+function playbackActive(session, now = Date.now()) {
+  if (!session || !Array.isArray(session.playbackMarks) || !session.playbackMarks.length) return false;
+  return now < (session.playbackEndsAt || 0) + PLAYBACK_MARK_GRACE_MS;
+}
+
+/** The caller can hear the agent: the provider is generating, or Twilio is still playing buffered audio. */
+function agentAudible(session) {
+  return Boolean(session && (session.agentSpeaking || playbackActive(session)));
 }
 
 function clearBargeInTimer(session) {
@@ -2605,7 +2698,9 @@ function clearBargeInTimer(session) {
 
 function maybeBargeIn(session, reason) {
   if (session.holdMode) return;
-  if (!session.agentSpeaking) return;
+  // Generation may have ended (response.done, or OpenAI's own interrupt_response cancel) while Twilio still
+  // plays buffered audio: that is still interruptible.
+  if (!agentAudible(session)) return;
   if (!session.userSpeaking) return;
   const now = Date.now();
   if (session.bargeInSuppressedUntil && now < session.bargeInSuppressedUntil) {
@@ -2626,7 +2721,7 @@ function maybeBargeIn(session, reason) {
   const started = now;
   session.bargeInTimer = setTimeout(() => {
     session.bargeInTimer = null;
-    if (!session.userSpeaking || !session.agentSpeaking || session.holdMode) {
+    if (!session.userSpeaking || !agentAudible(session) || session.holdMode) {
       console.log(`[barge-in] aborted (echo/blip) callSid=${session.callSid}`);
       return;
     }
@@ -2830,16 +2925,21 @@ function openGrokSession(session) {
     }
   }
 
+  if (session.providerFailed) return;
+
   session.grokGen = (session.grokGen || 0) + 1;
   // A fresh provider session has produced no audio yet (OpenAI accepts the voice again).
   session.providerAudioProduced = false;
   session.playback = null;
+  session.providerSessionAcked = false;
   const model = session.model || provider.model;
   console.log(`[${tag}] connecting provider=${provider.id} model=${model} voice=${session.voice}`);
   const grokWs = new WebSocket(grokRealtimeUrlOverride || provider.realtimeUrl(model), {
     headers: provider.headers(provider.apiKey),
   });
   session.grokWs = grokWs;
+  // Covers a connect that hangs as well as a session.update that is never acknowledged.
+  armProviderAckTimer(session, grokWs);
 
   grokWs.on('open', () => {
     console.log(`[${tag}] open callSid=${session.callSid}`);
@@ -2876,31 +2976,172 @@ function openGrokSession(session) {
 
   grokWs.on('error', (err) => {
     logGrokSocketError(session, err);
+    // The upgrade was refused with an HTTP status: 400/401/403/404 = bad key, model or request (permanent).
+    const m = /Unexpected server response: (\d{3})/.exec(String((err && err.message) || ''));
+    if (m && session.grokWs === grokWs && PERMANENT_HTTP_STATUSES.has(Number(m[1]))) {
+      session.providerPermanentError = `connect refused (HTTP ${m[1]})`;
+    }
   });
 
   grokWs.on('close', (code, reason) => {
     console.log(`[${tag}] close callSid=${session.callSid} code=${code} reason=${reason}`);
     const unexpected = session.grokWs === grokWs;
-    if (unexpected) session.grokWs = null;
+    if (unexpected) {
+      session.grokWs = null;
+      clearProviderAckTimer(session);
+    }
     const twilioOpen = session.twilioWs && session.twilioWs.readyState === WebSocket.OPEN;
-    if (unexpected && twilioOpen && !session.hangupApproved && !session.autoHungUp) {
+    if (unexpected && twilioOpen && !session.hangupApproved && !session.autoHungUp && !session.providerFailed) {
+      // Auth / model / policy closes are permanent: no retries, end the call now.
+      const permanent = session.providerPermanentError || classifyProviderClose(code, reason);
+      if (permanent) {
+        failProvider(session, permanent);
+        return;
+      }
       // Also covers OpenAI's 60-minute session cap: the call continues on a new session with the transcript.
       console.warn(`[${tag}] unexpected close; last events: ${(session.grokTrace || []).join(' ')}`);
       session.grokReconnects = (session.grokReconnects || 0) + 1;
-      if (session.grokReconnects <= 3) {
-        session.resumePending = true;
-        session.responseActive = false;
-        session.agentSpeaking = false;
-        session.agentPartial = '';
-        setTimeout(() => {
-          if (session.twilioWs && session.twilioWs.readyState === WebSocket.OPEN && !session.grokWs) {
-            console.log(`[${tag}] reconnecting (${session.grokReconnects}) callSid=${session.callSid}`);
-            openGrokSession(session);
-          }
-        }, 250);
+      if (session.grokReconnects > PROVIDER_MAX_RECONNECTS) {
+        failProvider(session, `provider disconnected; ${PROVIDER_MAX_RECONNECTS} reconnects failed`);
+        return;
       }
+      session.resumePending = true;
+      session.responseActive = false;
+      session.agentSpeaking = false;
+      session.agentPartial = '';
+      setTimeout(() => {
+        if (session.twilioWs && session.twilioWs.readyState === WebSocket.OPEN && !session.grokWs) {
+          console.log(`[${tag}] reconnecting (${session.grokReconnects}) callSid=${session.callSid}`);
+          openGrokSession(session);
+        }
+      }, 250);
     }
   });
+}
+
+// ─── Provider failure: a paid call must never sit silent on a dead provider ───
+const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404]);
+const PERMANENT_PROVIDER_CODE_RE =
+  /^(?:invalid_api_key|incorrect_api_key|invalid_model|model_not_found|unknown_model|unsupported_model|insufficient_quota|account_deactivated|unauthorized|forbidden|authentication_error|permission_denied|billing_hard_limit_reached)$/i;
+
+function providerErrorCode(err) {
+  const code = err && (err.code || err.type);
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(String(code || '')) ? String(code) : '';
+}
+
+/**
+ * Permanent provider error (retrying cannot help) -> short non-secret reason; otherwise ''.
+ * Permanent: bad/missing key, unknown model, no quota, or an invalid_request_error about the session config
+ * (or any invalid_request_error before the session was acknowledged).
+ */
+function classifyProviderError(session, err) {
+  if (!err || typeof err !== 'object') return '';
+  const code = String(err.code || '');
+  const type = String(err.type || '');
+  if (PERMANENT_PROVIDER_CODE_RE.test(code)) return `provider error ${code}`;
+  if (PERMANENT_PROVIDER_CODE_RE.test(type)) return `provider error ${type}`;
+  if (type === 'invalid_request_error') {
+    const param = String(err.param || '');
+    const message = String(err.message || '');
+    if (/^session(?:\.|$)/.test(param) || (!session.providerSessionAcked && /session|model/i.test(message))) {
+      return `session config rejected${code ? ` (${providerErrorCode(err)})` : ''}`;
+    }
+  }
+  return '';
+}
+
+/** WebSocket close that means "do not reconnect": policy violation, or an auth/model reason. */
+function classifyProviderClose(code, reason) {
+  const r = String(reason || '');
+  if (code === 1008) return 'provider closed the session (policy)';
+  if (/invalid.?api.?key|unauthori[sz]ed|forbidden|authentication|model.{0,20}(?:not found|invalid|does not exist)/i.test(r)) {
+    return `provider closed the session (code ${Number(code) || 0})`;
+  }
+  return '';
+}
+
+function clearProviderAckTimer(session) {
+  if (session && session.providerAckTimer) {
+    clearTimeout(session.providerAckTimer);
+    session.providerAckTimer = null;
+  }
+}
+
+function armProviderAckTimer(session, ws) {
+  clearProviderAckTimer(session);
+  session.providerAckTimer = setTimeout(() => {
+    session.providerAckTimer = null;
+    if (session.grokWs !== ws || session.providerSessionAcked || session.providerFailed) return;
+    failProvider(session, `no session acknowledgement within ${PROVIDER_SESSION_ACK_MS} ms`);
+  }, PROVIDER_SESSION_ACK_MS);
+  if (typeof session.providerAckTimer.unref === 'function') session.providerAckTimer.unref();
+}
+
+function noteProviderSessionAck(session) {
+  session.providerSessionAcked = true;
+  clearProviderAckTimer(session);
+}
+
+/**
+ * The speech provider cannot serve this call (permanent error, no session ack, or reconnects exhausted).
+ * Once per call: record outcome `failed` with source `provider_failed` and a short reason, emit a
+ * `provider_failed` event, close the provider socket, then replace the live call's TwiML with a short spoken
+ * apology and <Hangup/> (REST hangup if that update fails). Returns a promise for the Twilio side.
+ */
+function failProvider(session, reason) {
+  if (!session || session.providerFailed) return Promise.resolve(false);
+  if (session.hangupApproved || session.autoHungUp) return Promise.resolve(false);
+  session.providerFailed = true;
+  const why = String(reason || 'provider failure').slice(0, 160);
+  const callSid = session.callSid;
+  const tag = providerFor(session).tag;
+  console.error(`[${tag}] provider failed callSid=${callSid} reason=${why}; ending the call`);
+  clearProviderAckTimer(session);
+  clearBargeInTimer(session);
+  clearSoftContinue(session);
+  clearFastAnswer(session);
+  clearTimeout(session.voicemailHangupTimer);
+  clearTimeout(session.autoHangupTimer);
+  session.resumePending = false;
+  session.responseActive = false;
+  session.agentSpeaking = false;
+  session.hangupApproved = true;
+  const g = session.grokWs;
+  session.grokWs = null;
+  try {
+    if (g) g.close();
+  } catch {
+    /* ignore */
+  }
+  const at = new Date().toISOString();
+  const rec = upsertRecord(callSid, { provider_failure: { reason: why, at } });
+  emitEvent(callSid, { type: 'provider_failed', reason: why, ts: at });
+  setOutcome(
+    callSid,
+    outcomeLib.blankOutcome('failed', {
+      source: 'provider_failed',
+      error: why,
+      summary: 'The voice provider failed, so the call was ended with a short apology.',
+    })
+  );
+  if (rec) writeRecord(rec);
+  const twiml = `<Response>${sayTwiml(PROVIDER_FAILURE_LINE)}<Hangup/></Response>`;
+  if (!twilioClient || !callSid || !CALL_SID_RE.test(callSid)) {
+    cleanupSession(session, { hangupTwilio: false });
+    return Promise.resolve(false);
+  }
+  session.providerFailurePromise = twilioClient
+    .calls(callSid)
+    .update({ twiml })
+    .then(() => {
+      console.log(`[${tag}] fallback message + hangup sent callSid=${callSid}`);
+      return true;
+    })
+    .catch((err) => {
+      console.error(`[${tag}] fallback TwiML update failed callSid=${callSid}: ${maskPhoneNumbersInText(String((err && err.message) || err)).slice(0, 200)}; hanging up`);
+      return hangupTwilioCall(callSid).then(() => true);
+    });
+  return session.providerFailurePromise;
 }
 
 /**
@@ -2913,6 +3154,7 @@ function handleProviderMessage(session, rawEvent, deps) {
   for (const event of events) {
     if (!event || typeof event !== 'object') continue;
     if (event.type && !/delta/.test(event.type)) noteGrokTrace(session, '<', event.type);
+    if (event.type === 'session.updated') noteProviderSessionAck(session);
     if (event.type === 'session.updated' && session.resumePending) {
       session.resumePending = false;
       const resumeText = session.resumeText;
@@ -2973,6 +3215,7 @@ function handleGrokEvent(session, event, deps) {
             media: { payload: delta },
           })
         );
+        maybeSendPlaybackMark(session);
       }
       break;
     }
@@ -3112,10 +3355,23 @@ function handleGrokEvent(session, event, deps) {
 
     case 'response.done': {
       session.responseActive = false;
+      const resp = event.response || {};
+      if (resp.status === 'failed') {
+        const why = classifyProviderError(session, (resp.status_details && resp.status_details.error) || {});
+        console.warn(
+          `[${providerFor(session).tag}] response failed callSid=${session.callSid} code=${providerErrorCode((resp.status_details && resp.status_details.error) || {}) || '?'}`
+        );
+        if (why) {
+          failProvider(session, why);
+          break;
+        }
+      }
       // Voicemail message spoken after the AMD beep: hang up once it has played out.
+      let voicemailMessageDone = false;
       if (session.voicemailLeaving && session.lastAgentAudioAt > session.voicemailNoteAt && !session.autoHangupPending) {
         session.autoHangupPending = true;
         session.autoHangupReason = 'voicemail left';
+        voicemailMessageDone = true;
       }
       if (session.pendingResponseCreate) {
         session.pendingResponseCreate = false;
@@ -3126,16 +3382,13 @@ function handleGrokEvent(session, event, deps) {
       session.stageDirectionSuppressed = false;
       // Mark when Twilio finishes playing THIS response — soft-continue waits for that
       // (scheduling on response.done was too early: generation ends before playback).
+      // Playback stays "audible" (barge-in still armed) until this final mark echoes or Twilio is cleared.
       if (session.twilioWs && session.streamSid) {
-        const markName = `resp_${Date.now()}`;
-        session.pendingPlaybackMark = markName;
-        session.twilioWs.send(
-          JSON.stringify({
-            event: 'mark',
-            streamSid: session.streamSid,
-            mark: { name: markName },
-          })
-        );
+        session.playbackMarkSeq = (session.playbackMarkSeq || 0) + 1;
+        const markName = sendPlaybackMark(session, { final: true, name: `resp_${Date.now()}_${session.playbackMarkSeq}` });
+        session.pendingPlaybackMark = markName || null;
+        // The voicemail counts as left only once Twilio has played it (mark echoed, not cleared).
+        if (voicemailMessageDone && markName) session.voicemailMark = markName;
       } else if (session.softContinue) {
         scheduleSoftContinue(session, 'no-twilio-mark');
       }
@@ -3158,10 +3411,14 @@ function handleGrokEvent(session, event, deps) {
       break;
     }
 
-    case 'error':
+    case 'error': {
       console.error(`[${providerFor(session).tag}] server error:`, maskPhoneNumbersInText(JSON.stringify(event.error || event)));
       session.awaitingAudioConfigAck = false;
+      // Auth / model / rejected session config: retrying cannot help, end the call with a fallback line.
+      const why = classifyProviderError(session, event.error || {});
+      if (why) failProvider(session, why);
       break;
+    }
 
     default:
       // Keep noise low; uncomment for deep debug:
@@ -3210,7 +3467,7 @@ function handleTwilioMessage(session, raw) {
         );
       }
       console.log(
-        `[twilio] start streamSid=${session.streamSid} callSid=${session.callSid} style=${session.style || 'support'} goal=${(session.goal || '').slice(0, 60)}`
+        `[twilio] start streamSid=${session.streamSid} callSid=${session.callSid} style=${session.style || 'support'} goal_chars=${String(session.goal || '').length}`
       );
       break;
     }
@@ -3226,8 +3483,10 @@ function handleTwilioMessage(session, raw) {
 
     case 'dtmf': {
       const digit = msg.dtmf?.digit;
-      console.log(`[twilio] dtmf digit=${digit} callSid=${session.callSid}`);
-      appendTranscript(session, 'them', `[DTMF ${digit}]`);
+      // Keypad entries can be PINs or account numbers: never log or store the digit itself.
+      console.log(`[twilio] dtmf received ${dtmfCountLabel(digit)} callSid=${session.callSid}`);
+      appendTranscript(session, 'them', dtmfTranscriptLabel(digit, 'received'));
+      emitEvent(session.callSid, { type: 'dtmf', direction: 'received', count: dtmfKeyCount(digit), ts: new Date().toISOString() });
       // Inject as text cue so the model knows a key was pressed on the far end
       sendGrok(session, {
         type: 'conversation.item.create',
@@ -3242,6 +3501,11 @@ function handleTwilioMessage(session, raw) {
 
     case 'mark': {
       const markName = msg.mark?.name || '';
+      const echo = notePlaybackMarkEcho(session, markName);
+      if (markName && session.voicemailMark && markName === session.voicemailMark) {
+        session.voicemailMark = '';
+        if (!echo.cleared) noteVoicemailLeft(session);
+      }
       // Playback reached our end-of-response mark → now the user hears silence
       if (
         markName &&
@@ -3271,6 +3535,8 @@ function handleTwilioMessage(session, raw) {
         session.responseActive = false;
         session.agentSpeaking = false;
         session.pendingPlaybackMark = null;
+        session.playbackMarks = [];
+        clearProviderAckTimer(session);
         try {
           if (g) g.close();
         } catch {
@@ -3339,6 +3605,7 @@ function cleanupSession(session, { hangupTwilio } = { hangupTwilio: false }) {
   clearTimeout(session.holdEndTimer);
   clearTimeout(session.holdCapTimer);
   clearTimeout(session.voicemailHangupTimer);
+  clearProviderAckTimer(session);
   persistCall(session);
   clearBargeInTimer(session);
   clearSoftContinue(session);
@@ -3369,6 +3636,25 @@ function cleanupSession(session, { hangupTwilio } = { hangupTwilio: false }) {
   if (hangupTwilio) {
     hangupTwilioCall(session.callSid).catch(() => {});
   }
+}
+
+/**
+ * DTMF redaction. Keypresses can be PINs, account or card numbers, so the digits themselves never go to logs,
+ * transcripts, events, the call record or outcome extraction. Only the key count is kept:
+ *   transcript: "[DTMF: 5 digits, sent]", "[DTMF: 5 digits, sent by operator]", "[DTMF: 1 digit, received]"
+ * Pauses (w/W) are not counted.
+ */
+function dtmfKeyCount(digits) {
+  return String(digits || '').replace(/[^0-9A-Da-d*#]/g, '').length;
+}
+
+function dtmfCountLabel(digits) {
+  const n = dtmfKeyCount(digits);
+  return `${n} digit${n === 1 ? '' : 's'}`;
+}
+
+function dtmfTranscriptLabel(digits, status) {
+  return `[DTMF: ${dtmfCountLabel(digits)}, ${status}]`;
 }
 
 function sanitizeDtmfDigits(raw) {
@@ -3410,9 +3696,9 @@ function onDtmfMediaRebound(session) {
   session.pendingDtmfToolCallId = null;
   session.pendingDtmfDigits = '';
   if (toolCallId) {
-    completePressDigitsTool(session, toolCallId, { ok: true, digits });
+    completePressDigitsTool(session, toolCallId, { ok: true, result: `sent ${dtmfCountLabel(digits)}` });
   }
-  console.log(`[dtmf] media rebound, grok session kept callSid=${session.callSid} digits=${digits}`);
+  console.log(`[dtmf] media rebound, grok session kept callSid=${session.callSid} ${dtmfCountLabel(digits)}`);
 }
 
 function buildPlayDigitsThenConnectTwiml({
@@ -3752,7 +4038,7 @@ function knownNumberEntry(session, cleanDigits) {
  */
 function checkAgentDtmf(session, clean) {
   if (!/[0-9A-D*#]/i.test(clean)) {
-    return { ok: false, log: `pauses only keys=${clean}`, error: 'Do not call press_digits with only pauses. Continue holding.' };
+    return { ok: false, log: 'pauses only', error: 'Do not call press_digits with only pauses. Continue holding.' };
   }
   if (session.awaitingMediaRebind) {
     return { ok: false, log: 'media rebind', error: 'A keypress is already in progress.' };
@@ -3766,10 +4052,9 @@ function checkAgentDtmf(session, clean) {
   }
   const missing = unannouncedDtmfKeys(session, clean);
   if (missing.length && !knownNumberEntry(session, clean)) {
-    const keys = String(clean).replace(/[wW]/g, '') || clean;
     return {
       ok: false,
-      log: `digit not announced keys=${keys}`,
+      log: `digit not announced ${dtmfCountLabel(clean)}`,
       error: farEndAsksForNumberEntry(farEndSpeechSinceLastPress(session))
         ? 'Those digits are not in your task, notes, or answers. Never invent a number: use ask_assistant to get it, or hold.'
         : 'That digit was not announced in the menu. Continue holding and do not invent a digit.',
@@ -3805,11 +4090,11 @@ async function playDtmf(session, clean, source) {
       session.dtmfLocked = true;
       session.dtmfLockedReason = 'press';
     }
-    appendTranscript(session, 'agent', source === 'operator' ? `[DTMF sent ${clean} (operator)]` : `[DTMF sent ${clean}]`);
+    appendTranscript(session, 'agent', dtmfTranscriptLabel(clean, source === 'operator' ? 'sent by operator' : 'sent'));
     session.dtmfLockTranscriptMark = session.transcript.length;
-    emitEvent(session.callSid, { type: 'dtmf', digits: clean, source, ts: new Date().toISOString() });
+    emitEvent(session.callSid, { type: 'dtmf', direction: 'sent', count: dtmfKeyCount(clean), source, status: 'sent', ts: new Date().toISOString() });
     console.log(
-      `[dtmf] in-band source=${source} digits=${clean} frames=${frames} durationMs=${durationMs} streamSid=${session.streamSid} callSid=${session.callSid}`
+      `[dtmf] in-band source=${source} ${dtmfCountLabel(clean)} frames=${frames} durationMs=${durationMs} streamSid=${session.streamSid} callSid=${session.callSid}`
     );
   } catch (err) {
     session.dtmfPlaybackUntil = 0;
@@ -3840,9 +4125,10 @@ async function sendOutboundDtmf(session, digits, toolCallId) {
   }
   try {
     await playDtmf(session, clean, 'agent');
+    // Count only: the model must not see (and repeat into the transcript) the digits it just sent.
     completePressDigitsTool(session, toolCallId, {
       ok: true,
-      digits: clean,
+      result: `sent ${dtmfCountLabel(clean)}`,
       method: 'in-band',
       instruction: 'Do not speak this tool result. Do not narrate that digits were sent. Wait for the next menu or a live person.',
     });
@@ -5281,10 +5567,38 @@ function sendPrivateSystemNote(session, text) {
   });
 }
 
-/** Apply an AMD result to a call. Exported for tests. */
+/**
+ * Apply an AMD result to a call. Exported for tests.
+ * Gated: unknown calls, calls that turned AMD off (`amd:false`; records without the field count as on) and
+ * ended calls are ignored without creating or changing a record. Idempotent: a repeated result is a no-op, and
+ * once a hangup or voicemail message has been acted on, later results are no-ops.
+ */
 function applyAmdResult(callSid, answeredBy) {
   const result = String(answeredBy || '').trim().toLowerCase();
   const session = sessionsByCallSid.get(callSid) || pendingByCallSid.get(callSid) || null;
+  const existing = callRecord(callSid);
+  if (!existing && !session) {
+    console.log(`[amd] ignored: unknown call callSid=${callSid}`);
+    return { ok: true, action: 'ignored_unknown' };
+  }
+  const amdEnabled = session ? session.amd !== false : existing.amd !== false;
+  if (!amdEnabled) {
+    console.log(`[amd] ignored: AMD is off for this call callSid=${callSid}`);
+    return { ok: true, action: 'ignored_amd_off' };
+  }
+  const ended =
+    (existing && (TERMINAL_STATUSES.has(existing.status) || existing.stream_status === 'ended')) ||
+    (session && (session.hangupApproved || session.autoHungUp || session.providerFailed));
+  if (ended) {
+    console.log(`[amd] ignored: call already ended callSid=${callSid}`);
+    return { ok: true, action: 'ignored_ended' };
+  }
+  const acted = (session && session.amdAction) || (existing && existing.amd_action) || '';
+  const previous = (session && session.answeredBy) || (existing && existing.answeredBy) || '';
+  if (acted || previous === result) {
+    console.log(`[amd] duplicate or late result ignored callSid=${callSid}${acted ? ` (already ${acted})` : ''}`);
+    return { ok: true, action: 'duplicate' };
+  }
   if (session) session.answeredBy = result;
   const rec = upsertRecord(callSid, { answeredBy: result });
   if (!rec) return { ok: false };
@@ -5292,20 +5606,27 @@ function applyAmdResult(callSid, answeredBy) {
   const mode = (session && session.onVoicemail) || (rec.on_voicemail === 'ignore' ? 'ignore' : 'leave_message');
   console.log(`[amd] ${result || '(empty)'} callSid=${callSid}${mode === 'ignore' ? ' (on_voicemail=ignore, no action)' : ''}`);
   let action = 'none';
+  const markActed = (a) => {
+    if (session) session.amdAction = a;
+    rec.amd_action = a;
+  };
   if (mode === 'ignore') {
     // Recorded and emitted above; no hangup, no note, no voicemail outcome or timers.
     action = 'ignored';
   } else if (result === 'fax') {
+    markActed('hangup');
     setOutcome(callSid, outcomeLib.blankOutcome('failed', { source: 'status', answeredBy: result, summary: 'A fax machine answered.' }));
     hangupForAmd(session, callSid);
     action = 'hangup';
   } else if (MACHINE_END_RESULTS.has(result)) {
     const live = session && liveSession(callSid);
     if (mode === 'hangup' || !live) {
+      markActed('hangup');
       setOutcome(callSid, outcomeLib.blankOutcome('voicemail', { source: 'status', answeredBy: result, summary: 'Reached voicemail; hung up without leaving a message.' }));
       hangupForAmd(session, callSid);
       action = 'hangup';
     } else {
+      markActed('leave_message');
       const msg = session.voicemailMessage
         ? `Say exactly this message, word for word: "${session.voicemailMessage}"`
         : `Leave one short message: who you are (${AGENT_INTRO}), who you represent, why you are calling, and the callback number only if your task gives one. No sensitive details.`;
@@ -5319,9 +5640,17 @@ function applyAmdResult(callSid, answeredBy) {
       );
       setTimeout(() => sendGrok(session, { type: 'response.create' }), 80);
       // Backstop: hang up even if the message never finishes playing.
+      clearTimeout(session.voicemailHangupTimer);
       session.voicemailHangupTimer = setTimeout(() => autoHangupNow(session, 'voicemail fallback'), 60000);
       if (typeof session.voicemailHangupTimer.unref === 'function') session.voicemailHangupTimer.unref();
-      setOutcome(callSid, outcomeLib.blankOutcome('voicemail', { source: 'status', answeredBy: result, summary: 'Reached voicemail; left a message.' }));
+      // "Requested" now; "left" only once Twilio echoes the playback mark after the message (noteVoicemailLeft).
+      rec.voicemail_message = 'requested';
+      setOutcome(callSid, outcomeLib.blankOutcome('voicemail', {
+        source: 'status',
+        answeredBy: result,
+        voicemail_message: 'requested',
+        summary: 'Reached voicemail; message requested.',
+      }));
       action = 'leave_message';
     }
   } else if (result === 'machine_start' && session && liveSession(callSid)) {
@@ -5331,6 +5660,23 @@ function applyAmdResult(callSid, answeredBy) {
   if (session) persistCall(session);
   else writeRecord(rec);
   return { ok: true, action };
+}
+
+/** Twilio echoed the mark after the voicemail message: it has actually played. */
+function noteVoicemailLeft(session) {
+  const callSid = session.callSid;
+  const rec = callRecord(callSid);
+  if (!rec || rec.voicemail_message === 'left') return;
+  rec.voicemail_message = 'left';
+  rec.voicemail_left_at = new Date().toISOString();
+  const current = session.outcome || rec.outcome;
+  if (current && current.source === 'status' && current.voicemail_message === 'requested') {
+    setOutcome(callSid, { ...current, voicemail_message: 'left', summary: 'Reached voicemail; left a message.' }, { force: true });
+  } else {
+    writeRecord(rec);
+  }
+  emitEvent(callSid, { type: 'status', status: 'voicemail_left', ts: rec.voicemail_left_at });
+  console.log(`[amd] voicemail message played callSid=${callSid}`);
 }
 
 /** Twilio async AMD callback (AsyncAmdStatusCallback on outbound calls). */
@@ -5443,12 +5789,13 @@ app.post('/calls/:id/dtmf', requireBridgeAuth, async (req, res) => {
         content: [
           {
             type: 'input_text',
-            text: `PRIVATE NOTE: ${OPERATOR_LABEL} pressed "${clean}" on the keypad for you. Never mention it. Wait silently for the next menu prompt or a live person.`,
+            text: `PRIVATE NOTE: ${OPERATOR_LABEL} pressed ${dtmfCountLabel(clean)} on the keypad for you. Never mention it. Wait silently for the next menu prompt or a live person.`,
           },
         ],
       },
     });
-    res.json({ ok: true, call_id: id, digits: clean, durationMs });
+    // Echoes the operator's own request; never stored or logged.
+    res.json({ ok: true, call_id: id, digits: clean, count: dtmfKeyCount(clean), durationMs });
   } catch (err) {
     console.error(`[dtmf] operator send failed callSid=${id}:`, maskPhoneNumbersInText(err && err.message));
     res.status(409).json({ error: 'could not send tones: media stream not ready' });
@@ -6141,6 +6488,14 @@ module.exports = {
   ENABLE_AMD,
   MAX_CALL_MINUTES,
   MAX_HOLD_MINUTES,
+  failProvider,
+  classifyProviderError,
+  classifyProviderClose,
+  PROVIDER_SESSION_ACK_MS,
+  PROVIDER_FAILURE_LINE,
+  agentAudible,
+  playbackActive,
+  dtmfTranscriptLabel,
 };
 
 // Test seams stay off unless the shell had NODE_ENV=test before this module

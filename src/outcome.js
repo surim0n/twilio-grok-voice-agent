@@ -96,10 +96,21 @@ const EXTRACTION_SYSTEM_PROMPT = [
   'Reply with the JSON object only.',
 ].join('\n');
 
+/** The bridge's own count-only keypad line, e.g. "[DTMF: 5 digits, sent]". Anything else tagged DTMF is redacted. */
+const SAFE_DTMF_TAG_RE = /^\[DTMF: \d+ digits?(?:, [a-z ]{1,30})?\]$/;
+
+/**
+ * Defensive: keypad entries (PINs, account numbers) never reach the extraction model, even from older call
+ * records that stored the digits ("[DTMF sent 1234]", "[DTMF 5]").
+ */
+function redactDtmf(text) {
+  return String(text || '').replace(/\[\s*DTMF\b[^\]\n]{0,80}\]?/gi, (m) => (SAFE_DTMF_TAG_RE.test(m) ? m : '[DTMF keypress]'));
+}
+
 function transcriptText(lines) {
   return (lines || [])
     .filter((l) => l && l.text)
-    .map((l) => `${l.speaker === 'agent' || l.role === 'agent' ? 'Assistant' : 'Other party'}: ${String(l.text).trim()}`)
+    .map((l) => `${l.speaker === 'agent' || l.role === 'agent' ? 'Assistant' : 'Other party'}: ${redactDtmf(String(l.text).trim())}`)
     .join('\n')
     .slice(-30000);
 }
@@ -163,5 +174,6 @@ module.exports = {
   blankOutcome,
   extractOutcome,
   transcriptText,
+  redactDtmf,
   EXTRACTION_SYSTEM_PROMPT,
 };

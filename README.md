@@ -121,6 +121,7 @@ The essentials:
 | `TWILIO_SAY_VOICE` | no | `Polly.Matthew-Neural` (default) voice for the handoff whisper and error messages; empty = Twilio's default voice |
 | `ENABLE_AMD` | no | `1` (default) voicemail detection on outbound calls (Twilio bills it per call); `0` off |
 | `MAX_CALL_MINUTES` / `MAX_HOLD_MINUTES` | no | `60` / `30` (defaults): call length cap and hold time before you are asked |
+| `PROVIDER_SESSION_ACK_MS` | no | `8000` (default): if the voice provider doesn't accept the session in time (or the key/model is bad, or reconnects run out), the caller hears a short apology and the call ends with outcome `failed` / `source:"provider_failed"` |
 | `ENABLE_OUTCOME_EXTRACTION` | no | `1` (default): fill `outcome` from the transcript when the agent didn't report one |
 
 Every other knob (voice activity, barge-in, inbound prompts, timeouts, recording, the security model) is in

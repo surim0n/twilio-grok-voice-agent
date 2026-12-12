@@ -199,7 +199,8 @@ check(s.dtmfLocked && s.dtmfLockedReason === 'human', 'a person after a press lo
   const media = frames.filter((f) => f.event === 'media');
   check(media.length > 0 && media.every((f) => f.streamSid === 'MZ_test'), 'operator tones are written into the same media stream');
   check(r.durationMs > 700, 'durationMs includes the w pause');
-  check(live.transcript.some((l) => l.text === '[DTMF sent 1w# (operator)]'), 'transcript marks the operator press');
+  check(live.transcript.some((l) => l.text === '[DTMF: 2 digits, sent by operator]'), 'transcript marks the operator press by key count only');
+  check(!live.transcript.some((l) => /1w#|DTMF sent 1/.test(l.text)), 'transcript never holds the operator digits');
   check(live.dtmfLockedReason === 'human', 'operator press keeps the human lock for the agent');
   check(live.dtmfPlaybackUntil > 0, 'agent audio is suppressed during playback');
 

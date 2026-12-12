@@ -128,7 +128,7 @@ function request(port, method, path, body) {
     const d = await request(port, 'POST', `/calls/${callSid}/dtmf`, { digits: '1' });
     check(d.status === 200 && d.json.digits === '1', '/calls/{id}/dtmf works on an openai call');
     check(twilio.sent.filter((m) => m.event === 'media').length > mediaBefore + 5, 'tones were written into the Twilio media stream');
-    check(await waitFor(() => c1.msgs.find((m) => m.type === 'conversation.item.create' && m.item.content && /pressed "1"/.test(m.item.content[0].text))), 'model is told about the operator keypress');
+    check(await waitFor(() => c1.msgs.find((m) => m.type === 'conversation.item.create' && m.item.content && /pressed 1 digit on the keypad/.test(m.item.content[0].text))), 'model is told about the operator keypress (count only)');
     // Agent audio arriving while tones play is dropped.
     session.dtmfPlaybackUntil = Date.now() + 5000;
     const mediaNow = twilio.sent.filter((m) => m.event === 'media').length;

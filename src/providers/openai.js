@@ -74,14 +74,19 @@ function createOpenAIProvider(cfg) {
     return out;
   }
 
-  /** Estimated ms of the current assistant audio item that Twilio has actually played. */
+  /**
+   * Ms of the current assistant audio item that Twilio has actually played: the position of the last playback
+   * mark Twilio echoed for this item (`ackedMs`). Before any mark for the item comes back, falls back to a
+   * wall-clock estimate from when its audio started playing.
+   */
   function playedMs(session, now) {
     const p = session && session.playback;
     if (!p || !p.itemId || !p.sentBytes) return null;
-    const t = now || Date.now();
     const sentMs = Math.floor(p.sentBytes / PCMU_BYTES_PER_MS);
+    if (typeof p.ackedMs === 'number') return { played: Math.min(sentMs, Math.floor(p.ackedMs)), sentMs, source: 'mark' };
+    const t = now || Date.now();
     const played = Math.max(0, Math.min(sentMs, t - (p.startAt || t)));
-    return { played: Math.floor(played), sentMs };
+    return { played: Math.floor(played), sentMs, source: 'estimate' };
   }
 
   return {

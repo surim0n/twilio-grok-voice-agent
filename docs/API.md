@@ -12,7 +12,7 @@ Base URL `https://<PUBLIC_HOST>`. Every route except `/health` and the Twilio we
 | `GET /calls/{call_id}/stream` | | Server-Sent Events (below) |
 | `POST /calls/{call_id}/say` | `{note}` | `{ok, urgent}`; 409 if the call is not live |
 | `POST /calls/{call_id}/answer` | `{question_id, answer}` | `{ok}`; 404 unknown question, 409 already answered or timed out |
-| `POST /calls/{call_id}/dtmf` | `{digits}`: 1-32 of `0-9 * # A-D`, `w` = 0.5 s pause, `W` = 1 s pause | `{ok, call_id, digits, durationMs}` once the tones have played. 400 bad digits, 404 unknown call, 409 not live / media not ready / tones already playing |
+| `POST /calls/{call_id}/dtmf` | `{digits}`: 1-32 of `0-9 * # A-D`, `w` = 0.5 s pause, `W` = 1 s pause | `{ok, call_id, digits, count, durationMs}` once the tones have played (`digits` echoes your request only; it is never stored or logged). 400 bad digits, 404 unknown call, 409 not live / media not ready / tones already playing |
 | `POST /calls/{call_id}/transfer` | `{reason?}` | `{ok, status:"connecting"}`; hands the call to `OWNER_PHONE`. 409 if not live or handoff is off |
 | `GET /health` | | Public status, no secrets (below) |
 | `POST /twilio/voice` | Twilio webhook | TwiML; set as the number's Voice URL (inbound calls) |
@@ -78,10 +78,14 @@ record and emitted as `{"type":"status","status":"amd","answeredBy":"…"}`.
 | --- | --- |
 | `human`, `unknown` | Recorded only. |
 | `machine_start` | The agent is told to stay silent until the greeting ends. |
-| `machine_end_beep`, `machine_end_silence`, `machine_end_other` | `leave_message`: the agent leaves the message now, then the bridge hangs up once it has played (60 s backstop). `hangup`: the bridge hangs up. Outcome `voicemail` either way. |
+| `machine_end_beep`, `machine_end_silence`, `machine_end_other` | `leave_message`: the agent leaves the message now, then the bridge hangs up once it has played (60 s backstop). The outcome is `voicemail` with `voicemail_message:"requested"` at once, and becomes `"left"` (summary "left a message", record `voicemail_left_at`, stream `status: voicemail_left`) only when Twilio confirms the message has played (its playback mark comes back). `hangup`: the bridge hangs up. Outcome `voicemail` either way. |
 | `fax` | Hang up, outcome `failed`. |
 
 With `on_voicemail:"ignore"` every result is recorded and emitted only: no note, no hangup, no outcome.
+
+The callback is ignored (no record is created or changed) for an unknown call SID, for a call placed with `amd:false`
+(records without an `amd` field count as on), and for a call that has already ended. It is idempotent: a repeated result is a
+no-op, and once a hangup or voicemail message has been acted on, later results are no-ops.
 
 Twilio bills AMD per call, and the machine result takes a few seconds (the end-of-greeting result waits for the beep or
 silence). The transcript heuristics that keep the opener off voicemail greetings still apply when AMD is off or undecided.
@@ -173,6 +177,9 @@ progress), `holdStartedAt` is set while on hold, `holdEvents` counts holds.
 - `extracted`: the call ended without a report, so the bridge read the transcript with the call's provider text model
   (`OUTCOME_MODEL_XAI` / `OUTCOME_MODEL_OPENAI`, JSON output, `OUTCOME_TIMEOUT_MS`). Includes `model`.
 - `missing`: extraction failed, was disabled (`ENABLE_OUTCOME_EXTRACTION=0`) or there was nothing to read; `error` says why.
+- `provider_failed`: the speech provider failed (no session acknowledgement within `PROVIDER_SESSION_ACK_MS`, a bad key or
+  model, or reconnects exhausted). `outcome` is `failed`, `error` is a short non-secret reason, and the caller heard a short
+  apology before the bridge hung up. The record also has `provider_failure: {reason, at}`.
 
 It is set a second or two after the call ends (longer when extracted). `GET /calls` includes the `outcome` object but not
 `task`, `facts` or `instructions`.
@@ -189,7 +196,9 @@ Each event has an `event:` name equal to its `type`, and JSON `data`:
 {"type":"utterance","speaker":"agent","text":"…","ts":"…"}
 {"type":"utterance","speaker":"callee","text":"…","ts":"…"}
 {"type":"question","question_id":"q_…","text":"…","ts":"…"}
-{"type":"dtmf","digits":"2","source":"agent"|"operator","ts":"…"}
+{"type":"dtmf","direction":"sent","count":1,"source":"agent"|"operator","status":"sent","ts":"…"}
+{"type":"dtmf","direction":"received","count":1,"ts":"…"}
+{"type":"provider_failed","reason":"no session acknowledgement within 8000 ms","ts":"…"}
 {"type":"status","status":"amd","answeredBy":"machine_end_beep","ts":"…"}
 {"type":"status","status":"hold_started","holdEvents":1,"ts":"…"}
 {"type":"status","status":"hold_cap_reached","holdMinutes":30,"ts":"…"}
@@ -232,7 +241,9 @@ The bridge emits a `question` event and waits `QUESTION_TIMEOUT_MS` (default 90 
 Keys are sent **in-band**: the bridge synthesises the DTMF tones as 8 kHz μ-law and writes them into the same Twilio Media
 Stream the agent talks on. The call is not redirected, so the Grok session, the stream and the transcript continue. While the
 tones play, agent audio is cancelled and suppressed so it can't overlap them. This works the same on both providers. Each press appears in the transcript as an
-`agent` line `[DTMF sent 2]` (or `[DTMF sent 2 (operator)]`) and as a `dtmf` stream event.
+`agent` line `[DTMF: 1 digit, sent]` (or `[DTMF: 1 digit, sent by operator]`) and as a `dtmf` stream event with `count`.
+Keys the far end presses appear as `[DTMF: 1 digit, received]`. The digits themselves are never written to logs,
+transcripts, events, the call record or outcome extraction (they can be PINs or account numbers).
 
 - **The voice agent** has a `press_digits(digits)` tool. For "press N for X" menus it may only press a key the menu announced
   since its last press. When the menu asks it to *enter* a number (account, policy, PIN, date, extension…) it may send the
@@ -240,7 +251,7 @@ tones play, agent audio is cancelled and suppressed so it can't overlap them. Th
   `/answer`; otherwise it must use `ask_assistant`. After a press it waits for the next menu prompt; once a person is on the
   line it stops pressing.
 - **You** can override with `POST /calls/{id}/dtmf {"digits":"1"}`. This skips the agent's guards (announced-key rule,
-  post-press and human locks), tells the agent privately what was pressed, and returns after the tones have played.
+  post-press and human locks), tells the agent privately how many keys were pressed, and returns after the tones have played.
 
 ## Voices
 

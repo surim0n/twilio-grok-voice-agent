@@ -118,6 +118,7 @@ The essentials:
 | `DATA_DIR` | no | `/data` (mount a volume here) |
 | `OWNER_PHONE` | no | `+14165550123`, enables handoffs to your phone and marks calls to/from it as owner calls |
 | `INBOUND_CALLS` | no | `0` to reject inbound calls (not billed) |
+| `TWILIO_SAY_VOICE` | no | `Polly.Matthew-Neural` (default) voice for the handoff whisper and error messages; empty = Twilio's default voice |
 | `ENABLE_AMD` | no | `1` (default) voicemail detection on outbound calls (Twilio bills it per call); `0` off |
 | `MAX_CALL_MINUTES` / `MAX_HOLD_MINUTES` | no | `60` / `30` (defaults): call length cap and hold time before you are asked |
 | `ENABLE_OUTCOME_EXTRACTION` | no | `1` (default): fill `outcome` from the transcript when the agent didn't report one |

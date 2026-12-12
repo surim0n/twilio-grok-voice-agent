@@ -272,8 +272,9 @@ Set `OWNER_PHONE`. Two ways to start one:
    transfers.
 
 The bridge waits for the agent's last words to finish playing, then redirects the live call to `<Dial>` `OWNER_PHONE`
-(caller ID = your Twilio number). The callee hears ringing. When the owner answers they hear a whisper: "Handoff from your AI
-assistant. <reason>. Connecting you now." Then the two are connected and the AI leaves the call.
+(caller ID = your Twilio number). The callee hears ringing. When the owner answers they hear a whisper: "Handoff from your
+assistant. <reason>. Connecting you now." (spoken in `TWILIO_SAY_VOICE`, default `Polly.Matthew-Neural`; the callee never
+hears it). Then the two are connected and the AI leaves the call.
 
 If the owner doesn't answer within `HANDOFF_RING_SECONDS`, the AI comes back on the line, says the owner isn't available, and
 offers to take a message. The conversation after the handoff isn't transcribed. The owner's leg is billed as a second

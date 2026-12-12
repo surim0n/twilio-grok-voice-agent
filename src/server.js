@@ -98,6 +98,8 @@ const MEDIA_STREAM_SECRET = String(process.env.MEDIA_STREAM_SECRET || '').trim()
 const ALLOW_UNAUTHENTICATED_OPERATOR = process.env.ALLOW_UNAUTHENTICATED_OPERATOR === '1';
 const ENABLE_RECORDING = process.env.ENABLE_RECORDING === '1';
 const SKIP_AI_DISCLOSURE = process.env.SKIP_AI_DISCLOSURE === '1';
+/** Voice for TwiML <Say> (handoff whisper, fallbacks). Unset = Polly.Matthew-Neural; empty = Twilio's default voice. */
+const TWILIO_SAY_VOICE = process.env.TWILIO_SAY_VOICE === undefined ? 'Polly.Matthew-Neural' : String(process.env.TWILIO_SAY_VOICE).trim();
 const LOG_TRANSCRIPTS = process.env.LOG_TRANSCRIPTS === '1';
 /** Twilio answering machine detection on outbound calls (async, DetectMessageEnd). Exactly 0 disables. */
 const ENABLE_AMD = String(process.env.ENABLE_AMD || '1').trim() !== '0';
@@ -1236,7 +1238,7 @@ function buildBusinessCallRules({ calleeIsOwner = false, allowTransfer = Boolean
     '- If you reach voicemail, wait for the beep, then leave the approved message once (who you are, who you represent, why, and the callback number if one was provided), and hang up. Don\'t leave sensitive details.',
     'If you can\'t proceed',
     '- Wrong number, refusal, identity mismatch, or any threat: end the call politely and report it.',
-    `- If asked "are you a robot?", don't deny it. Say you are ${owner}'s assistant and ${transferOffer}.`,
+    `- If asked "are you a robot?", do not lie and do not claim to be human. Say you are ${owner}'s assistant, calling on ${owner}'s behalf, and ${transferOffer}.`,
     '- If told "this call is recorded", just continue.',
   ].join('\n');
 }
@@ -4778,7 +4780,7 @@ app.post('/twilio/voice', (req, res) => {
     res.type('text/xml').send(twiml);
   } catch (err) {
     logTwimlConnectError(err);
-    res.status(500).type('text/xml').send('<Response><Say>Sorry, the assistant is unavailable.</Say><Hangup/></Response>');
+    res.status(500).type('text/xml').send(`<Response>${sayTwiml('Sorry, the assistant is unavailable.')}<Hangup/></Response>`);
   }
 });
 
@@ -5480,6 +5482,12 @@ function xmlEscape(text) {
   return String(text || '').replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' })[c]);
 }
 
+/** <Say> with TWILIO_SAY_VOICE (attribute-escaped) and the text XML-escaped. Empty voice gives a bare <Say>. */
+function sayTwiml(text, voice = TWILIO_SAY_VOICE) {
+  const v = String(voice || '').trim();
+  return `${v ? `<Say voice="${xmlEscape(v)}">` : '<Say>'}${xmlEscape(text)}</Say>`;
+}
+
 function emitHandoff(session, status, extra) {
   const ev = { type: 'handoff', status, ts: new Date().toISOString(), ...(extra || {}) };
   emitEvent(session.callSid, ev);
@@ -5531,9 +5539,9 @@ function startHandoff(session, reason, source) {
 app.post('/twilio/whisper', (req, res) => {
   if (!validateTwilioWebhook(req)) return res.status(403).type('text/xml').send('<Response><Hangup/></Response>');
   const session = sessionsByCallSid.get(String(req.query.callSid || ''));
-  const reason = session ? session.handoffReason : 'a call from your AI assistant';
+  const reason = session ? session.handoffReason : 'a call from your assistant';
   if (session) emitHandoff(session, 'owner_answered', {});
-  res.type('text/xml').send(`<Response><Say>Handoff from your AI assistant. ${xmlEscape(reason)}. Connecting you now.</Say></Response>`);
+  res.type('text/xml').send(`<Response>${sayTwiml(`Handoff from your assistant. ${reason}. Connecting you now.`)}</Response>`);
 });
 
 /** <Dial action>: the owner leg ended or never connected. */
@@ -5563,7 +5571,7 @@ app.post('/twilio/handoff-result', (req, res) => {
     );
   } catch (err) {
     logTwimlConnectError(err);
-    res.type('text/xml').send(`<Response><Say>Sorry, ${xmlEscape(OWNER_FIRST_NAME)} is not available right now. Goodbye.</Say><Hangup/></Response>`);
+    res.type('text/xml').send(`<Response>${sayTwiml(`Sorry, ${OWNER_FIRST_NAME} is not available right now. Goodbye.`)}<Hangup/></Response>`);
   }
 });
 
